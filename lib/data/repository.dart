@@ -193,23 +193,61 @@ class Repository {
     found.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
 
     final now = DateTime.now().millisecondsSinceEpoch;
-    final sourceId = newId();
     final db = await _db;
+
+    // 同一个文件夹已经存在就复用它的 id —— 否则每点一次「刷新」就多出一个源，
+    // 外加一整份条目副本（旧的那份还留着），用户点两下就会撞上。
+    // 查重逻辑和 _persist 里对 location 的处理保持一致。
+    final existing = await db.query(
+      'sources',
+      where: 'location = ?',
+      whereArgs: [dirPath],
+      limit: 1,
+    );
+    final isNew = existing.isEmpty;
+    final sourceId = isNew ? newId() : existing.first['id'] as String;
+
+    // 一次性把已有条目捞出来。别在循环里逐条 query —— 文件夹里几千个文件
+    // 就是几千次 SQL。
+    final existingIds = <String>{
+      for (final r in await db.query(
+        'items',
+        columns: ['id'],
+        where: 'source_id = ?',
+        whereArgs: [sourceId],
+      ))
+        r['id'] as String,
+    };
+
     final batch = db.batch();
-    batch.insert('sources', {
-      'id': sourceId,
-      'name': name,
-      'kind': SourceKind.folder.name,
-      'location': dirPath,
-      'added_at': now,
-      'updated_at': now,
-    });
+    if (isNew) {
+      batch.insert('sources', {
+        'id': sourceId,
+        'name': name,
+        'kind': SourceKind.folder.name,
+        'location': dirPath,
+        'added_at': now,
+        'updated_at': now,
+      });
+    } else {
+      batch.update(
+        'sources',
+        {'name': name, 'updated_at': now},
+        where: 'id = ?',
+        whereArgs: [sourceId],
+      );
+    }
+
+    var added = 0;
     for (final f in found) {
       final path = f.path;
+      final id = stableItemId(sourceId, path);
+      if (!existingIds.contains(id)) added++;
+      // ignore 而不是 replace：已存在的条目保留进度和收藏，只把新文件补进来。
       batch.insert(
         'items',
         MediaItem(
-          id: stableItemId(sourceId, path),
+          id: id,
           sourceId: sourceId,
           title: prettyTitle(path),
           mediaUrl: path,
@@ -220,7 +258,10 @@ class Repository {
     }
     await batch.commit(noResult: true);
 
-    return ImportOutcome(added: found.length, total: found.length);
+    // 这里刻意不删「文件夹里已经不存在的条目」：外接硬盘没挂上、目录临时不可读
+    // 都会让文件看起来消失，自动删会连带清掉观看进度。死条目点开会给明确的
+    // 「播放失败 + 路径」，用户长按就能移除。和 _persist 的行为保持一致。
+    return ImportOutcome(added: added, total: found.length);
   }
 
   /// 解析文本并批量落库。重复导入同一个源不会把条目翻倍 ——

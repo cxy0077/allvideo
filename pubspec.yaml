@@ -4,7 +4,10 @@ publish_to: 'none'
 version: 0.1.0+1
 
 environment:
-  sdk: '>=3.4.0 <4.0.0'
+  # 下限是 3.6 而不是更低：代码里用了 Color.withValues(alpha:)，
+  # 那是 Flutter 3.27 / Dart 3.6 才有的 API。写松了会让别人在旧 SDK 上
+  # 撞到一堆 "withValues isn't defined" 而不是清晰的版本报错。
+  sdk: '>=3.6.0 <4.0.0'
 
 dependencies:
   flutter:

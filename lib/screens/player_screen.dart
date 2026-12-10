@@ -79,6 +79,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _bind();
 
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    // main.dart 把方向锁死在竖屏了，播放页必须放开，否则横屏视频永远是竖的
+    // —— 那句「播放页里 SystemChrome 会自己放开方向」的注释靠的就是这一行。
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
 
     // 放到首帧之后再 open：_open 里有 setState，在 initState 里同步调用不安全。
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -170,7 +173,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Future<void> _onCompleted() async {
     await _save();
     if (!mounted) return;
-    await _repo.saveProgress(_current.id, 0, _duration.inMilliseconds);
+    // 存成「进度 == 时长」，不是 0。
+    // 存 0 会让 hasProgress 变 false：列表里显示成「未开始」、还会掉进「未看」
+    // 筛选里 —— 明明刚看完。存满则 isFinished 为 true，而 _open 的续播逻辑
+    // 本来就会跳过 isFinished，所以下次照样从头播，同时列表正确显示「已看完」。
+    final d = _duration.inMilliseconds;
+    if (d > 0) await _repo.saveProgress(_current.id, d, d);
     if (!mounted) return;
     if (_autoplayNext && _index + 1 < widget.items.length) {
       _showFlash('下一集');
@@ -244,6 +252,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       s.cancel();
     }
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    // 恢复 main.dart 设的竖屏锁定，别把方向放开的状态泄漏回列表页
+    SystemChrome.setPreferredOrientations(const <DeviceOrientation>[
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.portraitDown,
+    ]);
     _player.dispose();
     super.dispose();
   }
@@ -603,7 +616,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   iconSize: 20,
                   onPressed: () async {
                     final wasFav = _isFav;
-                    await LibraryState.of(context, listen: false).toggleFavorite(_current);
+                    // 用 setFavorite 写目标值，不能用 toggleFavorite ——
+                    // 后者基于传入 item 的 favorite 取反，而 _current 是快照，
+                    // 第二次点击会拿旧值再取反，导致永远取消不掉收藏。
+                    await LibraryState.of(context, listen: false)
+                        .setFavorite(_current.id, !wasFav);
                     if (!mounted) return;
                     setState(() => _favOverride = !wasFav);
                     _showFlash(wasFav ? '已取消收藏' : '已收藏');

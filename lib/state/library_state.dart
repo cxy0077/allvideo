@@ -130,6 +130,15 @@ class LibraryState extends ChangeNotifier {
     await reloadItems();
   }
 
+  /// 直接写目标值，而不是「取反传入的 item」。
+  ///
+  /// 播放页必须用这个：它手里的 `MediaItem` 是进页面时的快照，看完一集再点收藏
+  /// 时快照早就过期了，`toggleFavorite` 会基于旧值取反，结果永远取消不掉收藏。
+  Future<void> setFavorite(String id, bool value) async {
+    await repository.setFavorite(id, value);
+    await reloadItems();
+  }
+
   Future<void> removeItem(MediaItem item) async {
     await repository.deleteItem(item.id);
     await reloadItems();
