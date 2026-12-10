@@ -2,6 +2,10 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+// analyzer 会报 unnecessary_import，说 sqflite_common_ffi 已经提供了同样的符号。
+// 但这个 import 不能删：sqflite 这个包负责注册 Android/iOS 上的 MethodChannel
+// 工厂，sqflite_common_ffi 只在桌面端提供 FFI 工厂。删了移动端就没有 factory 了。
+// ignore: unnecessary_import
 import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 

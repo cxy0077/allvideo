@@ -12,7 +12,6 @@
 library;
 
 import '../core/format.dart';
-import '../models/models.dart';
 
 /// 解析出来的一条记录。还没落库，所以不带 id。
 class ParsedEntry {

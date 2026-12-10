@@ -47,7 +47,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Duration _duration = Duration.zero;
   bool _playing = false;
   bool _buffering = false;
-  Tracks _tracks = Tracks();
+  Tracks _tracks = const Tracks();
   double _rate = 1.0;
   double _volume = 100;
   String? _error;
@@ -194,7 +194,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   Future<void> _seekBy(Duration delta) async {
     if (_isLive) return;
-    final target = (_position + delta).clamp(Duration.zero, _duration);
+    // Duration 没有 clamp —— 那是 num 上的方法。手动夹一下。
+    var target = _position + delta;
+    if (target < Duration.zero) target = Duration.zero;
+    if (target > _duration) target = _duration;
     await _player.seek(target);
     if (!mounted) return;
     setState(() => _position = target);
@@ -441,8 +444,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
               color: const Color(0xFF1B1B22),
               icon: const Icon(Icons.subtitles_outlined, color: Colors.white),
               onSelected: (v) {
-                if (v == 'sub') return _pickTrack(isSubtitle: true);
-                if (v == 'aud') return _pickTrack(isSubtitle: false);
+                // 不能写 `return _pickTrack(...)` —— onSelected 是 void 回调，
+                // 从 void 闭包里 return 一个 Future<void> 是编译错误。
+                if (v == 'sub') {
+                  _pickTrack(isSubtitle: true);
+                } else if (v == 'aud') {
+                  _pickTrack(isSubtitle: false);
+                }
               },
               itemBuilder: (_) => const [
                 PopupMenuItem(value: 'sub', child: Text('字幕轨', style: TextStyle(color: Colors.white))),
@@ -662,8 +670,49 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// media_kit 会在轨道列表头部塞 `auto` / `no` 两个伪轨道，
   /// 直接渲染出来会出现两个没意义的选项，这里过滤掉。
-  List<T> _realTracks<T extends Track>(List<T> all) =>
-      all.where((t) => t.id != 'auto' && t.id != 'no' && t.id != null).toList();
+  ///
+  /// 参数是 `List<dynamic>` 而不是泛型 `<T extends Track>`：当前 media_kit 里
+  /// `SubtitleTrack` / `AudioTrack` 并不是公开 `Track` 类的子类型（列表元素实际是
+  /// 一个私有的 `_Track`），写 `T extends Track` 会推断失败直接编译不过。
+  List<dynamic> _realTracks(List<dynamic> all) => all.where((t) {
+        final id = _trackId(t);
+        return id != null && id != 'auto' && id != 'no';
+      }).toList();
+
+  // 下面三个访问器全部包 try：`id` 在 SubtitleTrack / AudioTrack 上确定存在，
+  // 但 `title` / `language` 在不同版本里不一定有。取不到就退化成「轨道 N」，
+  // 不该让整个选择菜单崩掉。
+  static String? _trackId(dynamic t) {
+    try {
+      return t.id as String?;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String? _trackTitle(dynamic t) {
+    try {
+      return t.title as String?;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String? _trackLanguage(dynamic t) {
+    try {
+      return t.language as String?;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _trackLabel(dynamic t, int i) {
+    final title = _trackTitle(t);
+    if (title != null && title.isNotEmpty) return title;
+    final lang = _trackLanguage(t);
+    if (lang != null && lang.isNotEmpty) return lang;
+    return '轨道 ${i + 1}';
+  }
 
   Future<void> _pickRate() async {
     const rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
@@ -703,8 +752,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   Future<void> _pickTrack({required bool isSubtitle}) async {
     final tracks = isSubtitle ? _realTracks(_tracks.subtitle) : _realTracks(_tracks.audio);
-    final current = isSubtitle ? _player.state.track.subtitle : _player.state.track.audio;
-    final currentId = current.id;
+    final currentId = isSubtitle
+        ? _trackId(_player.state.track.subtitle)
+        : _trackId(_player.state.track.audio);
+
+    // 先把每行要显示的东西算出来，免得在 build 里对同一个元素反复跑 try/catch。
+    final rows = <_TrackRow>[
+      for (var i = 0; i < tracks.length; i++)
+        _TrackRow(
+          id: _trackId(tracks[i]),
+          label: _trackLabel(tracks[i], i),
+          language: _trackLanguage(tracks[i]),
+          active: _trackId(tracks[i]) != null && _trackId(tracks[i]) == currentId,
+        ),
+    ];
 
     final picked = await showModalBottomSheet<int>(
       context: context,
@@ -724,31 +785,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   style: const TextStyle(color: Colors.white70)),
               onTap: () => Navigator.of(ctx).pop(-1),
             ),
-            if (tracks.isEmpty)
+            if (rows.isEmpty)
               const Padding(
                 padding: EdgeInsets.all(16),
                 child: Text('这个源没有内嵌的可选轨道',
                     style: TextStyle(color: Colors.white38, fontSize: 12)),
               ),
-            for (var i = 0; i < tracks.length; i++)
+            for (var i = 0; i < rows.length; i++)
               ListTile(
                 dense: true,
                 leading: Icon(
-                  tracks[i].id == currentId ? Icons.radio_button_checked : Icons.radio_button_off,
+                  rows[i].active ? Icons.radio_button_checked : Icons.radio_button_off,
                   size: 18,
-                  color: tracks[i].id == currentId ? const Color(0xFF6C5CE7) : Colors.white30,
+                  color: rows[i].active ? const Color(0xFF6C5CE7) : Colors.white30,
                 ),
                 title: Text(
-                  _trackLabel(tracks[i], i),
+                  rows[i].label,
                   style: TextStyle(
-                    color: tracks[i].id == currentId ? const Color(0xFF6C5CE7) : Colors.white,
+                    color: rows[i].active ? const Color(0xFF6C5CE7) : Colors.white,
                     fontSize: 14,
                   ),
                 ),
-                subtitle: tracks[i].language != null && tracks[i].language!.isNotEmpty
-                    ? Text(tracks[i].language!,
-                        style: const TextStyle(color: Colors.white38, fontSize: 11))
-                    : null,
+                subtitle: (rows[i].language ?? '').isEmpty
+                    ? null
+                    : Text(rows[i].language!,
+                        style: const TextStyle(color: Colors.white38, fontSize: 11)),
                 onTap: () => Navigator.of(ctx).pop(i),
               ),
             const SizedBox(height: 8),
@@ -766,21 +827,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
       return;
     }
-    final t = tracks[picked];
-    final id = t.id ?? '${picked + 1}';
-    if (isSubtitle) {
-      await _player.setSubtitleTrack(SubtitleTrack.uri(id));
-    } else {
-      await _player.setAudioTrack(AudioTrack.uri(id));
-    }
-  }
 
-  static String _trackLabel(Track t, int i) {
-    final title = t.title;
-    if (title != null && title.isNotEmpty) return title;
-    final lang = t.language;
-    if (lang != null && lang.isNotEmpty) return lang;
-    return '轨道 ${i + 1}';
+    final raw = rows[picked].id;
+    final uri = (raw == null || raw.isEmpty) ? (picked + 1).toString() : raw;
+    if (isSubtitle) {
+      await _player.setSubtitleTrack(SubtitleTrack.uri(uri));
+    } else {
+      await _player.setAudioTrack(AudioTrack.uri(uri));
+    }
   }
 
   void _showPlaylist() {
@@ -836,4 +890,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
   }
+}
+
+/// 轨道选择菜单里的一行。提前算好，避免在 build 期间反复跑动态成员访问。
+class _TrackRow {
+  const _TrackRow({
+    required this.id,
+    required this.label,
+    required this.language,
+    required this.active,
+  });
+
+  final String? id;
+  final String label;
+  final String? language;
+  final bool active;
 }
