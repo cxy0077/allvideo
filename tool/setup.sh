@@ -96,39 +96,57 @@ done
 # Gradle 子工程，compileSdk 写死在它自己 pub-cache 里的 android/build.gradle 里。
 # file_picker 8.x 写的是 34，而它的传递依赖 flutter_plugin_android_lifecycle 要求 36，
 # 于是 :file_picker:checkReleaseAarMetadata 直接失败。
-# 从根工程对所有 subprojects 统一覆盖一次，一把解决全部插件，不用逐个 pin 版本。
+#
+# 挂点必须是 settings.gradle 的 gradle.beforeProject，不能是根 build.gradle 的
+# subprojects { afterEvaluate { } }。后者会抛：
+#   Cannot run Project.afterEvaluate(Action) when the project is already evaluated.
+# 因为 Flutter 的 Gradle 插件会触发 evaluationDependsOnChildren，等根工程脚本跑到
+# subprojects{} 时，部分子工程已经 evaluate 完了，再注册 afterEvaluate 就非法。
+#
+# beforeProject 在每个 project 求值「之前」触发，此时注册 afterEvaluate 永远合法；
+# 而且我们的回调注册得比 AGP 自己的早 → 先执行，正好赶在 AGP 配置任务之前改完值。
 MARK='tool/setup.sh 注入的 compileSdk 覆盖'
-ROOT_GRADLE=''
-for f in android/build.gradle.kts android/build.gradle; do
-  if [[ -f "$f" ]]; then ROOT_GRADLE="$f"; break; fi
+SETTINGS_GRADLE=''
+for f in android/settings.gradle.kts android/settings.gradle; do
+  if [[ -f "$f" ]]; then SETTINGS_GRADLE="$f"; break; fi
 done
 
-if [[ -z "$ROOT_GRADLE" ]]; then
-  echo "    ! 没找到根 build.gradle(.kts)，跳过子工程 compileSdk 覆盖"
-elif grep -q "$MARK" "$ROOT_GRADLE"; then
-  echo "    = $ROOT_GRADLE 已注入过，跳过"
-elif [[ "$ROOT_GRADLE" == *.kts ]]; then
-  cat >> "$ROOT_GRADLE" <<'KTS'
+if [[ -z "$SETTINGS_GRADLE" ]]; then
+  echo "    ! 没找到 settings.gradle(.kts)，跳过子工程 compileSdk 覆盖"
+elif grep -q "$MARK" "$SETTINGS_GRADLE"; then
+  echo "    = $SETTINGS_GRADLE 已注入过，跳过"
+elif [[ "$SETTINGS_GRADLE" == *.kts ]]; then
+  cat >> "$SETTINGS_GRADLE" <<'KTS'
 
 // --- tool/setup.sh 注入的 compileSdk 覆盖 ---
-// 用反射而不是 extensions.configure<BaseExtension>：后者要求根工程能解析到 AGP 的
-// 类型，跨 Flutter / AGP 版本不稳；反射只依赖 java.lang.reflect，一定能编译过。
-subprojects {
+// 用反射而不是 extensions.configure<BaseExtension>：后者要求脚本能解析到 AGP 的类型，
+// 跨 Flutter / AGP 版本不稳；反射只依赖 java.lang.reflect，一定能编译过。
+// Gradle Kotlin DSL 给 org.gradle.api.Action 装了 sam-with-receiver，
+// 所以 beforeProject / afterEvaluate 的 lambda 里 this 就是 Project。
+gradle.beforeProject {
     afterEvaluate {
         val androidExt = extensions.findByName("android") ?: return@afterEvaluate
         val target = 36
         val ms = androidExt.javaClass.methods
 
-        // 已经 >= 36 的插件不要动，否则等于把它降级
+        // 已经 >= 36 的工程不要动，否则等于把它降级
         val getter = ms.firstOrNull { it.name == "getCompileSdk" && it.parameterTypes.isEmpty() }
         val current = getter?.let { runCatching { it.invoke(androidExt) as? Int }.getOrNull() }
         if (current != null && current >= target) return@afterEvaluate
 
-        val setter = ms.firstOrNull { it.name == "setCompileSdk" && it.parameterTypes.size == 1 }
-        if (setter != null) {
-            runCatching { setter.invoke(androidExt, target) }
-            return@afterEvaluate
+        // AGP 各版本暴露的写法不一样（setCompileSdk / setCompileSdkVersion /
+        // compileSdkVersion(int)），按顺序试，第一个成功的就用它。
+        var applied = false
+        for (m in ms) {
+            if (m.parameterTypes.size != 1) continue
+            if (m.name != "setCompileSdk" && m.name != "setCompileSdkVersion") continue
+            if (runCatching { m.invoke(androidExt, target) }.isSuccess) {
+                applied = true
+                break
+            }
         }
+        if (applied) return@afterEvaluate
+
         ms.firstOrNull {
             it.name == "compileSdkVersion" &&
                 it.parameterTypes.size == 1 &&
@@ -137,15 +155,15 @@ subprojects {
     }
 }
 KTS
-  echo "    + $ROOT_GRADLE: subprojects compileSdk -> 36 (Kotlin DSL)"
+  echo "    + $SETTINGS_GRADLE: beforeProject compileSdk -> 36 (Kotlin DSL)"
 else
-  cat >> "$ROOT_GRADLE" <<'GROOVY'
+  cat >> "$SETTINGS_GRADLE" <<'GROOVY'
 
 // --- tool/setup.sh 注入的 compileSdk 覆盖 ---
-subprojects {
-    afterEvaluate { project ->
-        if (project.hasProperty('android')) {
-            def ext = project.android
+gradle.beforeProject { p ->
+    p.afterEvaluate {
+        if (p.hasProperty('android')) {
+            def ext = p.android
             def current = null
             try { current = ext.compileSdk } catch (ignored) { }
             if (current == null || current < 36) {
@@ -155,7 +173,7 @@ subprojects {
     }
 }
 GROOVY
-  echo "    + $ROOT_GRADLE: subprojects compileSdk -> 36 (Groovy)"
+  echo "    + $SETTINGS_GRADLE: beforeProject compileSdk -> 36 (Groovy)"
 fi
 
 echo "==> [4/4] flutter pub get"
