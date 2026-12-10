@@ -1,0 +1,12 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  errors:
+    # media_kit 的部分 API 在不同小版本间签名有微调，先降级为提示，避免 CI 被卡住
+    deprecated_member_use: info
+
+linter:
+  rules:
+    prefer_single_quotes: true
+    unnecessary_this: true
+    avoid_print: false

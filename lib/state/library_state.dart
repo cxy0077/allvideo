@@ -1,0 +1,219 @@
+import 'package:flutter/material.dart';
+
+import '../data/repository.dart';
+import '../models/models.dart';
+
+enum LibraryFilter { all, favorite, history, unwatched }
+
+/// 全局唯一的内存态 + 落库入口。
+///
+/// 没有引 provider / riverpod —— 一个 `InheritedNotifier` 就够了，
+/// 少一个依赖就少一处版本冲突的可能。
+class LibraryState extends ChangeNotifier {
+  LibraryState(this.repository);
+
+  final Repository repository;
+
+  List<MediaItem> _items = const [];
+  List<Source> _sources = const [];
+  bool _loading = true;
+  String _query = '';
+  LibraryFilter _filter = LibraryFilter.all;
+  bool _autoplayNext = true;
+  int _resumeThresholdSec = 20;
+
+  bool get loading => _loading;
+  List<Source> get sources => _sources;
+  String get query => _query;
+  LibraryFilter get filter => _filter;
+  bool get autoplayNext => _autoplayNext;
+  int get resumeThresholdSec => _resumeThresholdSec;
+
+  List<MediaItem> get items => _items;
+
+  /// 当前筛选 + 搜索命中的条目，就是首页列表要渲染的东西。
+  List<MediaItem> get visible {
+    final q = _query.trim().toLowerCase();
+    Iterable<MediaItem> it = _items;
+
+    switch (_filter) {
+      case LibraryFilter.favorite:
+        it = it.where((e) => e.favorite);
+        break;
+      case LibraryFilter.history:
+        it = it.where((e) => e.lastPlayedAt != null);
+        break;
+      case LibraryFilter.unwatched:
+        it = it.where((e) => e.progressMs == 0);
+        break;
+      case LibraryFilter.all:
+        break;
+    }
+
+    if (q.isNotEmpty) {
+      it = it.where((e) =>
+          e.title.toLowerCase().contains(q) || (e.groupTitle?.toLowerCase().contains(q) ?? false));
+    }
+
+    final list = it.toList();
+    // 「最近播放」排前面对追剧场景最顺手；没播过的按入库顺序垫后面。
+    list.sort((a, b) {
+      final av = a.lastPlayedAt ?? a.addedAt;
+      final bv = b.lastPlayedAt ?? b.addedAt;
+      return bv.compareTo(av);
+    });
+    return list;
+  }
+
+  /// 首页顶部那条「继续观看」横滑。只留没看完、且真的看了一会儿的。
+  List<MediaItem> get continueWatching {
+    final list = _items
+        .where((e) => e.hasProgress && !e.isFinished && e.progressMs > 30000)
+        .toList()
+      ..sort((a, b) => (b.lastPlayedAt ?? 0).compareTo(a.lastPlayedAt ?? 0));
+    return list.length > 12 ? list.sublist(0, 12) : list;
+  }
+
+  /// 按分组聚合，用于「全部」页的分组标题展示。
+  Map<String, List<MediaItem>> get grouped {
+    final out = <String, List<MediaItem>>{};
+    for (final e in visible) {
+      (out[e.groupTitle ?? '未分组'] ??= []).add(e);
+    }
+    return out;
+  }
+
+  Set<String> get groupNames => grouped.keys.toSet();
+
+  Future<void> load() async {
+    _loading = true;
+    notifyListeners();
+    final results = await Future.wait([
+      repository.items(),
+      repository.sources(),
+      repository.getBool('autoplay_next', fallback: true),
+      repository.getSetting('resume_threshold'),
+    ]);
+    _items = results[0] as List<MediaItem>;
+    _sources = results[1] as List<Source>;
+    _autoplayNext = results[2] as bool;
+    _resumeThresholdSec = int.tryParse(results[3] as String? ?? '') ?? 20;
+    _loading = false;
+    notifyListeners();
+  }
+
+  /// 只刷新条目，不动源列表 —— 存进度后调用，比全量 load 轻。
+  Future<void> reloadItems() async {
+    _items = await repository.items();
+    notifyListeners();
+  }
+
+  Future<void> reloadSources() async {
+    _sources = await repository.sources();
+    notifyListeners();
+  }
+
+  void setQuery(String v) {
+    if (_query == v) return;
+    _query = v;
+    notifyListeners();
+  }
+
+  void setFilter(LibraryFilter v) {
+    if (_filter == v) return;
+    _filter = v;
+    notifyListeners();
+  }
+
+  Future<void> toggleFavorite(MediaItem item) async {
+    await repository.setFavorite(item.id, !item.favorite);
+    await reloadItems();
+  }
+
+  Future<void> removeItem(MediaItem item) async {
+    await repository.deleteItem(item.id);
+    await reloadItems();
+    await reloadSources();
+  }
+
+  Future<void> clearProgress(MediaItem item) async {
+    await repository.clearProgress(item.id);
+    await reloadItems();
+  }
+
+  Future<ImportOutcome> importUrl(String name, String url) async {
+    final r = await repository.importFromUrl(name, url);
+    if (r.ok) {
+      await Future.wait([reloadItems(), reloadSources()]);
+    }
+    return r;
+  }
+
+  Future<ImportOutcome> importContent(String name, String location, String content) async {
+    final r = await repository.importFromContent(name, location, content);
+    if (r.ok) {
+      await Future.wait([reloadItems(), reloadSources()]);
+    }
+    return r;
+  }
+
+  Future<ImportOutcome> importFolder(String name, String path) async {
+    final r = await repository.importFolder(name, path);
+    if (r.ok) {
+      await Future.wait([reloadItems(), reloadSources()]);
+    }
+    return r;
+  }
+
+  Future<ImportOutcome> refresh(Source s) async {
+    final r = await repository.refreshSource(s);
+    if (r.ok) {
+      await Future.wait([reloadItems(), reloadSources()]);
+    }
+    return r;
+  }
+
+  Future<void> deleteSource(Source s) async {
+    await repository.deleteSource(s.id);
+    await Future.wait([reloadItems(), reloadSources()]);
+  }
+
+  Future<void> setAutoplayNext(bool v) async {
+    _autoplayNext = v;
+    notifyListeners();
+    await repository.setBool('autoplay_next', v);
+  }
+
+  Future<void> setResumeThreshold(int seconds) async {
+    _resumeThresholdSec = seconds;
+    notifyListeners();
+    await repository.setSetting('resume_threshold', seconds.toString());
+  }
+
+  Future<void> wipeAll() async {
+    await repository.wipeAll();
+    _items = const [];
+    _sources = const [];
+    notifyListeners();
+  }
+
+  // ------------------------------------------------------------ inheritance
+
+  static Widget wrap({required LibraryState state, required Widget child}) =>
+      _InheritedLibrary(state: state, child: child);
+
+  static LibraryState of(BuildContext context, {bool listen = true}) {
+    final w = listen
+        ? context.dependOnInheritedWidgetOfExactType<_InheritedLibrary>()
+        : context.getInheritedWidgetOfExactType<_InheritedLibrary>();
+    assert(w != null, '没有找到 LibraryState —— 确认 widget 树里有 LibraryState.wrap()');
+    return w!.state;
+  }
+}
+
+class _InheritedLibrary extends InheritedNotifier<LibraryState> {
+  const _InheritedLibrary({required LibraryState state, required super.child})
+      : super(notifier: state);
+
+  LibraryState get state => notifier!;
+}

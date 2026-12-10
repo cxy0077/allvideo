@@ -1,0 +1,397 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:sqflite/sqflite.dart';
+
+import '../core/database.dart';
+import '../models/models.dart';
+import 'm3u.dart';
+
+/// 视频文件后缀，扫描本地文件夹时用。
+const Set<String> kVideoExtensions = {
+  '.mp4', '.mkv', '.mov', '.avi', '.flv', '.wmv', '.webm',
+  '.m4v', '.mpg', '.mpeg', '.ts', '.m2ts', '.3gp', '.rm', '.rmvb', '.vob',
+};
+
+class ImportOutcome {
+  const ImportOutcome({required this.added, required this.total, this.message});
+  final int added;
+  final int total;
+  final String? message;
+  bool get ok => message == null;
+}
+
+/// 所有落盘读写的唯一入口。UI 层不直接碰 Database。
+class Repository {
+  Repository(this._db);
+
+  final Future<Database> _db;
+
+  // ---------------------------------------------------------------- sources
+
+  Future<List<Source>> sources() async {
+    final db = await _db;
+    final rows = await db.query('sources', orderBy: 'added_at DESC');
+    final counts = <String, int>{};
+    final c = await db.rawQuery(
+      'SELECT source_id AS sid, COUNT(*) AS n FROM items WHERE source_id IS NOT NULL GROUP BY source_id',
+    );
+    for (final r in c) {
+      counts[r['sid'] as String] = (r['n'] as int?) ?? 0;
+    }
+    return rows.map((r) => Source.fromMap(r, itemCount: counts[r['id'] as String] ?? 0)).toList();
+  }
+
+  Future<void> touchSource(String id) async {
+    final db = await _db;
+    await db.update(
+      'sources',
+      {'updated_at': DateTime.now().millisecondsSinceEpoch},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<void> deleteSource(String id) async {
+    final db = await _db;
+    // 外键 CASCADE 会带走该源下所有条目，但收藏和进度也一起没了 —— 这是预期行为，
+    // 因为「删除源」就是「我不要这批东西了」。
+    await db.delete('sources', where: 'id = ?', whereArgs: [id]);
+  }
+
+  // ------------------------------------------------------------------ items
+
+  Future<List<MediaItem>> items({String? sourceId}) async {
+    final db = await _db;
+    final rows = await db.query(
+      'items',
+      where: sourceId == null ? null : 'source_id = ?',
+      whereArgs: sourceId == null ? null : [sourceId],
+      orderBy: 'added_at ASC',
+    );
+    return rows.map(MediaItem.fromMap).toList();
+  }
+
+  Future<MediaItem?> itemById(String id) async {
+    final db = await _db;
+    final rows = await db.query('items', where: 'id = ?', whereArgs: [id], limit: 1);
+    if (rows.isEmpty) return null;
+    return MediaItem.fromMap(rows.first);
+  }
+
+  Future<void> setFavorite(String id, bool value) async {
+    final db = await _db;
+    await db.update('items', {'favorite': value ? 1 : 0}, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<void> deleteItem(String id) async {
+    final db = await _db;
+    await db.delete('items', where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// 开始播放时记一笔。进度本身由 [saveProgress] 周期性写入。
+  Future<void> markPlaying(String id) async {
+    final db = await _db;
+    await db.rawUpdate(
+      'UPDATE items SET last_played_at = ?, play_count = play_count + 1 WHERE id = ?',
+      [DateTime.now().millisecondsSinceEpoch, id],
+    );
+  }
+
+  Future<void> saveProgress(String id, int progressMs, int durationMs) async {
+    final db = await _db;
+    await db.update(
+      'items',
+      {
+        'progress_ms': progressMs,
+        'duration_ms': durationMs,
+        'last_played_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<void> clearProgress(String id) async {
+    final db = await _db;
+    await db.update(
+      'items',
+      {'progress_ms': 0, 'duration_ms': 0},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  // -------------------------------------------------------------- importing
+
+  /// 从网络地址拉取 M3U 并入库。
+  Future<ImportOutcome> importFromUrl(String name, String url) async {
+    String text;
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20)
+      ..badCertificateCallback = (_, __, ___) => false;
+    try {
+      final req = await client.getUrl(Uri.parse(url));
+      req.headers.set(HttpHeaders.userAgentHeader, _kDefaultUa);
+      req.followRedirects = true;
+      req.maxRedirects = 5;
+      final res = await req.close();
+      if (res.statusCode != 200) {
+        return ImportOutcome(added: 0, total: 0, message: '下载失败：HTTP ${res.statusCode}');
+      }
+      text = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
+    } on SocketException catch (e) {
+      return ImportOutcome(added: 0, total: 0, message: '网络不可达：${e.message}');
+    } on HttpException catch (e) {
+      return ImportOutcome(added: 0, total: 0, message: '请求失败：${e.message}');
+    } on FormatException catch (e) {
+      return ImportOutcome(added: 0, total: 0, message: '地址不是合法的 URL：${e.message}');
+    } catch (e) {
+      return ImportOutcome(added: 0, total: 0, message: '未知错误：$e');
+    } finally {
+      client.close(force: true);
+    }
+
+    return _persist(name, SourceKind.m3u, url, text);
+  }
+
+  /// 从本地 M3U 文件内容入库（用户在文件选择器里挑的）。
+  Future<ImportOutcome> importFromContent(String name, String location, String content) {
+    return _persist(name, SourceKind.m3u, location, content);
+  }
+
+  /// 扫描本地文件夹，把里面的视频文件建成一个源。
+  Future<ImportOutcome> importFolder(String name, String dirPath) async {
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) {
+      return ImportOutcome(added: 0, total: 0, message: '文件夹不存在：$dirPath');
+    }
+
+    final found = <FileSystemEntity>[];
+    try {
+      await for (final e in dir.list(recursive: true, followLinks: false)) {
+        if (e is! File) continue;
+        final lower = e.path.toLowerCase();
+        final dot = lower.lastIndexOf('.');
+        if (dot < 0) continue;
+        if (!kVideoExtensions.contains(lower.substring(dot))) continue;
+        found.add(e);
+      }
+    } on FileSystemException catch (e) {
+      return ImportOutcome(
+        added: 0,
+        total: 0,
+        message: '没有读取权限：${e.osError?.message ?? e.message}',
+      );
+    }
+
+    if (found.isEmpty) {
+      return ImportOutcome(added: 0, total: 0, message: '这个文件夹里没找到视频文件');
+    }
+
+    found.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final sourceId = newId();
+    final db = await _db;
+    final batch = db.batch();
+    batch.insert('sources', {
+      'id': sourceId,
+      'name': name,
+      'kind': SourceKind.folder.name,
+      'location': dirPath,
+      'added_at': now,
+      'updated_at': now,
+    });
+    for (final f in found) {
+      final path = f.path;
+      batch.insert(
+        'items',
+        MediaItem(
+          id: stableItemId(sourceId, path),
+          sourceId: sourceId,
+          title: prettyTitle(path),
+          mediaUrl: path,
+          addedAt: now,
+        ).toMap(),
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
+    await batch.commit(noResult: true);
+
+    return ImportOutcome(added: found.length, total: found.length);
+  }
+
+  /// 解析文本并批量落库。重复导入同一个源不会把条目翻倍 ——
+  /// 稳定 ID + `ConflictAlgorithm.replace` 保证幂等，同时保留已有的进度和收藏。
+  Future<ImportOutcome> _persist(String name, SourceKind kind, String location, String content) async {
+    final result = parseM3u(content);
+    if (result.entries.isEmpty) {
+      return ImportOutcome(
+        added: 0,
+        total: 0,
+        message: result.skipped > 0
+            ? '解析到 ${result.skipped} 行，但没有一条是可用的媒体地址'
+            : '这个文件里没有可识别的条目',
+      );
+    }
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final db = await _db;
+
+    // 同一个 location 已经存在就复用它的 id，做到「刷新」而不是「新增」。
+    final existing = await db.query(
+      'sources',
+      where: 'location = ?',
+      whereArgs: [location],
+      limit: 1,
+    );
+    final sourceId = existing.isEmpty ? newId() : existing.first['id'] as String;
+
+    final batch = db.batch();
+    if (existing.isEmpty) {
+      batch.insert('sources', {
+        'id': sourceId,
+        'name': name,
+        'kind': kind.name,
+        'location': location,
+        'added_at': now,
+        'updated_at': now,
+      });
+    } else {
+      batch.update(
+        'sources',
+        {'name': name, 'updated_at': now},
+        where: 'id = ?',
+        whereArgs: [sourceId],
+      );
+    }
+
+    var added = 0;
+
+    // 一次性把这个源下已有的条目捞出来做成 map。
+    // 千万别在循环里逐条 query —— 一个一万行的 M3U 会跑一万次 SQL，慢到像卡死。
+    final prevRows = await db.query(
+      'items',
+      columns: ['id', 'progress_ms', 'duration_ms', 'favorite', 'play_count', 'last_played_at', 'added_at'],
+      where: 'source_id = ?',
+      whereArgs: [sourceId],
+    );
+    final prevById = {for (final r in prevRows) r['id'] as String: r};
+
+    for (final e in result.entries) {
+      final id = stableItemId(sourceId, e.url);
+      // 已存在的条目只更新标题/封面/分组，进度和收藏原样保留。
+      final old = prevById[id];
+      if (old == null) added++;
+
+      batch.insert(
+        'items',
+        MediaItem(
+          id: id,
+          sourceId: sourceId,
+          title: e.title,
+          mediaUrl: e.url,
+          posterUrl: e.logo,
+          groupTitle: e.group,
+          durationHint: e.durationHint,
+          addedAt: (old?['added_at'] as int?) ?? now,
+          favorite: ((old?['favorite'] as int?) ?? 0) == 1,
+          progressMs: (old?['progress_ms'] as int?) ?? 0,
+          durationMs: (old?['duration_ms'] as int?) ?? 0,
+          lastPlayedAt: old?['last_played_at'] as int?,
+          playCount: (old?['play_count'] as int?) ?? 0,
+          httpHeaders: e.headers,
+        ).toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await batch.commit(noResult: true);
+
+    return ImportOutcome(added: added, total: result.entries.length);
+  }
+
+  /// 刷新一个 M3U 源：重新拉一次并合并。
+  Future<ImportOutcome> refreshSource(Source s) async {
+    if (s.kind == SourceKind.folder) {
+      return importFolder(s.name, s.location);
+    }
+    if (s.location.startsWith('http://') || s.location.startsWith('https://')) {
+      return importFromUrl(s.name, s.location);
+    }
+    final f = File(s.location);
+    if (!await f.exists()) {
+      return ImportOutcome(added: 0, total: 0, message: '本地文件已不存在：${s.location}');
+    }
+    return importFromContent(s.name, s.location, await f.readAsString());
+  }
+
+  // ------------------------------------------------------------- quick adds
+
+  /// 手动加一条直链。
+  Future<MediaItem> addDirectUrl(String title, String url) async {
+    final db = await _db;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final item = MediaItem(
+      id: stableItemId('manual', url),
+      sourceId: null,
+      title: title.trim().isEmpty ? prettyTitle(url) : title.trim(),
+      mediaUrl: url.trim(),
+      addedAt: now,
+    );
+    await db.insert('items', item.toMap(), conflictAlgorithm: ConflictAlgorithm.ignore);
+    return item;
+  }
+
+  /// 把选中的本地视频文件直接加进库。
+  Future<int> addLocalFiles(List<String> paths) async {
+    final db = await _db;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final batch = db.batch();
+    var n = 0;
+    for (final path in paths) {
+      final id = stableItemId('local', path);
+      batch.insert(
+        'items',
+        MediaItem(
+          id: id,
+          sourceId: null,
+          title: prettyTitle(path),
+          mediaUrl: path,
+          addedAt: now,
+        ).toMap(),
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      n++;
+    }
+    await batch.commit(noResult: true);
+    return n;
+  }
+
+  // --------------------------------------------------------------- settings
+
+  Future<String?> getSetting(String key) async {
+    final db = await _db;
+    final rows = await db.query('kv', where: 'k = ?', whereArgs: [key], limit: 1);
+    return rows.isEmpty ? null : rows.first['v'] as String?;
+  }
+
+  Future<void> setSetting(String key, String value) async {
+    final db = await _db;
+    await db.insert('kv', {'k': key, 'v': value}, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<bool> getBool(String key, {bool fallback = false}) async {
+    final v = await getSetting(key);
+    return v == null ? fallback : v == '1';
+  }
+
+  Future<void> setBool(String key, bool value) => setSetting(key, value ? '1' : '0');
+
+  Future<void> wipeAll() async {
+    await Db.instance.wipe();
+  }
+
+  static const _kDefaultUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+}

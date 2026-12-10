@@ -1,0 +1,839 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+
+import '../core/format.dart';
+import '../data/repository.dart';
+import '../models/models.dart';
+import '../state/library_state.dart';
+
+/// 播放页。
+///
+/// 一次只往 mpv 里塞一个 [Media]，播放列表顺序由本页自己维护（[_index]）。
+/// 这样比用 media_kit 的 Playlist 模式可控得多 —— 我们需要在切集时单独
+/// 保存上一集的进度、单独读取下一集的续播位置。
+class PlayerScreen extends StatefulWidget {
+  const PlayerScreen({super.key, required this.items, required this.initialIndex});
+
+  final List<MediaItem> items;
+  final int initialIndex;
+
+  @override
+  State<PlayerScreen> createState() => _PlayerScreenState();
+}
+
+class _PlayerScreenState extends State<PlayerScreen> {
+  final Player _player = Player();
+  late final VideoController _controller;
+
+  final List<StreamSubscription<dynamic>> _subs = [];
+  Timer? _saveTimer;
+  Timer? _hideTimer;
+  Timer? _flashTimer;
+
+  late Repository _repo;
+  late bool _autoplayNext;
+  late int _resumeThresholdSec;
+
+  int _index = 0;
+  bool _controlsVisible = true;
+  bool _scrubbing = false;
+  double _scrubValue = 0;
+
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  bool _playing = false;
+  bool _buffering = false;
+  Tracks _tracks = Tracks();
+  double _rate = 1.0;
+  double _volume = 100;
+  String? _error;
+  String? _flash;
+  Offset? _doubleTapAt;
+
+  MediaItem get _current => widget.items[_index];
+  bool get _isLive => _duration <= Duration.zero;
+
+  /// 收藏状态以本地覆盖为准 —— `widget.items` 是进播放页时的快照，
+  /// 直接读 `_current.favorite` 会一直是旧值，图标点了不变。
+  bool? _favOverride;
+  bool get _isFav => _favOverride ?? _current.favorite;
+
+  @override
+  void initState() {
+    super.initState();
+
+    final n = widget.items.length;
+    // items 为空时 clamp(0, -1) 会抛 ArgumentError，先兜住。
+    _index = n == 0 ? 0 : widget.initialIndex.clamp(0, n - 1);
+
+    final state = LibraryState.of(context, listen: false);
+    _repo = state.repository;
+    _autoplayNext = state.autoplayNext;
+    _resumeThresholdSec = state.resumeThresholdSec;
+
+    _controller = VideoController(_player);
+    _bind();
+
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+
+    // 放到首帧之后再 open：_open 里有 setState，在 initState 里同步调用不安全。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _open(_index, resume: true);
+      _scheduleHide();
+    });
+  }
+
+  void _bind() {
+    _subs.add(_player.stream.position.listen((p) {
+      if (_scrubbing || !mounted) return;
+      setState(() => _position = p);
+    }));
+    _subs.add(_player.stream.duration.listen((d) {
+      if (!mounted) return;
+      setState(() => _duration = d);
+    }));
+    _subs.add(_player.stream.playing.listen((v) {
+      if (!mounted) return;
+      setState(() => _playing = v);
+    }));
+    _subs.add(_player.stream.buffering.listen((v) {
+      if (!mounted) return;
+      setState(() => _buffering = v);
+    }));
+    _subs.add(_player.stream.tracks.listen((t) {
+      if (!mounted) return;
+      setState(() => _tracks = t);
+    }));
+    _subs.add(_player.stream.error.listen((e) {
+      if (!mounted || e.isEmpty) return;
+      setState(() => _error = e);
+    }));
+    _subs.add(_player.stream.completed.listen((done) {
+      if (done) _onCompleted();
+    }));
+  }
+
+  Future<void> _open(int i, {bool resume = true}) async {
+    if (i < 0 || i >= widget.items.length) return;
+    final item = widget.items[i];
+
+    setState(() {
+      _index = i;
+      _error = null;
+      _position = Duration.zero;
+      _duration = Duration.zero;
+      _favOverride = null;
+    });
+
+    Duration? start;
+    if (resume && item.hasProgress && !item.isFinished) {
+      final p = Duration(milliseconds: item.progressMs);
+      final d = Duration(milliseconds: item.durationMs);
+      final tail = Duration(seconds: _resumeThresholdSec);
+      if (p > const Duration(seconds: 15) && (d - p) > tail) start = p;
+    }
+
+    try {
+      await _player.open(
+        Media(item.mediaUrl, start: start, httpHeaders: item.httpHeaders),
+        play: true,
+      );
+    } catch (e) {
+      if (mounted) setState(() => _error = '无法打开：$e');
+      return;
+    }
+
+    await _repo.markPlaying(item.id);
+    _restartSaveTimer();
+    _scheduleHide();
+  }
+
+  void _restartSaveTimer() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) => _save());
+  }
+
+  Future<void> _save() async {
+    if (widget.items.isEmpty) return;
+    final id = _current.id;
+    final p = _position.inMilliseconds;
+    final d = _duration.inMilliseconds;
+    if (d <= 0) return; // 直播流没有进度可存
+    await _repo.saveProgress(id, p, d);
+  }
+
+  Future<void> _onCompleted() async {
+    await _save();
+    if (!mounted) return;
+    await _repo.saveProgress(_current.id, 0, _duration.inMilliseconds);
+    if (!mounted) return;
+    if (_autoplayNext && _index + 1 < widget.items.length) {
+      _showFlash('下一集');
+      await _open(_index + 1, resume: false);
+    } else {
+      setState(() => _controlsVisible = true);
+    }
+  }
+
+  Future<void> _jumpTo(int i) async {
+    if (i == _index) return;
+    await _save();
+    if (!mounted) return;
+    await _open(i, resume: true);
+  }
+
+  void _togglePlay() {
+    _player.playOrPause();
+    _scheduleHide();
+  }
+
+  Future<void> _seekBy(Duration delta) async {
+    if (_isLive) return;
+    final target = (_position + delta).clamp(Duration.zero, _duration);
+    await _player.seek(target);
+    if (!mounted) return;
+    setState(() => _position = target);
+    _showFlash(delta.isNegative ? '-${delta.inSeconds.abs()}s' : '+${delta.inSeconds}s');
+    _scheduleHide();
+  }
+
+  void _showFlash(String text) {
+    if (!mounted) return;
+    _flashTimer?.cancel();
+    setState(() => _flash = text);
+    _flashTimer = Timer(const Duration(milliseconds: 700), () {
+      if (mounted) setState(() => _flash = null);
+    });
+  }
+
+  void _toggleControls() {
+    setState(() => _controlsVisible = !_controlsVisible);
+    if (_controlsVisible) {
+      _scheduleHide();
+    } else {
+      _hideTimer?.cancel();
+    }
+  }
+
+  void _scheduleHide() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && _playing && !_scrubbing) {
+        setState(() => _controlsVisible = false);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    // 退出前把进度写回去。dispose 不能 await，但 sqflite 的写操作已经入队，
+    // 加上播放中每 5 秒存一次，最多丢 5 秒。
+    unawaited(_save());
+    _saveTimer?.cancel();
+    _hideTimer?.cancel();
+    _flashTimer?.cancel();
+    for (final s in _subs) {
+      s.cancel();
+    }
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    _player.dispose();
+    super.dispose();
+  }
+
+  // ------------------------------------------------------------------- UI
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.items;
+
+    // 正常流程不会走到这里（openPlayer 只在非空列表上调用），但 _current 会
+    // 直接下标越界，兜一层比崩溃强。
+    if (items.isEmpty) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: Center(
+          child: TextButton.icon(
+            onPressed: () => Navigator.of(context).maybePop(),
+            icon: const Icon(Icons.arrow_back, color: Colors.white70),
+            label: const Text('没有可播放的条目', style: TextStyle(color: Colors.white70)),
+          ),
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Focus(
+        autofocus: true,
+        onKeyEvent: (_, e) {
+          if (e is! KeyDownEvent) return KeyEventResult.ignored;
+          switch (e.logicalKey) {
+            case LogicalKeyboardKey.space:
+            case LogicalKeyboardKey.keyK:
+              _togglePlay();
+              return KeyEventResult.handled;
+            case LogicalKeyboardKey.arrowLeft:
+              _seekBy(const Duration(seconds: -10));
+              return KeyEventResult.handled;
+            case LogicalKeyboardKey.arrowRight:
+              _seekBy(const Duration(seconds: 10));
+              return KeyEventResult.handled;
+            case LogicalKeyboardKey.arrowUp:
+              _setVolume((_volume + 5).clamp(0, 100));
+              return KeyEventResult.handled;
+            case LogicalKeyboardKey.arrowDown:
+              _setVolume((_volume - 5).clamp(0, 100));
+              return KeyEventResult.handled;
+            case LogicalKeyboardKey.escape:
+              Navigator.of(context).maybePop();
+              return KeyEventResult.handled;
+            default:
+              return KeyEventResult.ignored;
+          }
+        },
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Video(
+              controller: _controller,
+              controls: NoVideoControls,
+              fit: BoxFit.contain,
+            ),
+
+            // 手势层：放在控制条下面，保证按钮优先吃到点击。
+            Positioned.fill(child: _gestureLayer()),
+
+            if (_buffering && _error == null)
+              const Center(
+                child: SizedBox(
+                  width: 40,
+                  height: 40,
+                  child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white70),
+                ),
+              ),
+
+            if (_flash != null)
+              Center(
+                child: AnimatedOpacity(
+                  opacity: 1,
+                  duration: const Duration(milliseconds: 120),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(_flash!,
+                        style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
+                  ),
+                ),
+              ),
+
+            _topBar(items),
+            _centerControls(items),
+            _bottomBar(items),
+
+            if (_error != null) _errorOverlay(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _gestureLayer() {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _toggleControls,
+      onDoubleTapDown: (d) => _doubleTapAt = d.localPosition,
+      onDoubleTap: () {
+        final w = MediaQuery.of(context).size.width;
+        final x = _doubleTapAt?.dx ?? w / 2;
+        if (x < w * 0.33) {
+          _seekBy(const Duration(seconds: -10));
+        } else if (x > w * 0.67) {
+          _seekBy(const Duration(seconds: 10));
+        } else {
+          _togglePlay();
+        }
+      },
+      onVerticalDragUpdate: (d) {
+        // 右半屏调音量，左半屏留给系统亮度（App 层改不了，就不抢这个手势了）
+        final w = MediaQuery.of(context).size.width;
+        if ((d.globalPosition.dx) > w / 2) {
+          _setVolume((_volume - d.delta.dy * 0.4).clamp(0.0, 100.0));
+        }
+      },
+    );
+  }
+
+  void _setVolume(double v) {
+    setState(() => _volume = v);
+    _player.setVolume(v);
+  }
+
+  Widget _chrome({required Alignment align, required List<Color> colors, required Widget child}) {
+    return AnimatedOpacity(
+      opacity: _controlsVisible ? 1 : 0,
+      duration: const Duration(milliseconds: 180),
+      child: IgnorePointer(
+        ignoring: !_controlsVisible,
+        child: Align(
+          alignment: align,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              // colors[0] 永远在上：顶部条传 [黑, 透明]，底部条传 [透明, 黑]。
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: colors,
+              ),
+            ),
+            child: SafeArea(
+              top: align == Alignment.topCenter,
+              bottom: align == Alignment.bottomCenter,
+              child: child,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _topBar(List<MediaItem> items) {
+    return _chrome(
+      align: Alignment.topCenter,
+      colors: const [Colors.black87, Colors.transparent],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Row(
+          children: [
+            IconButton(
+              onPressed: () => Navigator.of(context).maybePop(),
+              icon: const Icon(Icons.arrow_back, color: Colors.white),
+            ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _current.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                  if (items.length > 1)
+                    Text(
+                      '${_index + 1} / ${items.length}',
+                      style: const TextStyle(color: Colors.white54, fontSize: 11),
+                    ),
+                ],
+              ),
+            ),
+            _iconButton(Icons.speed, () => _pickRate(), tooltip: '倍速 $_rate×'),
+            PopupMenuButton<String>(
+              tooltip: '轨道',
+              color: const Color(0xFF1B1B22),
+              icon: const Icon(Icons.subtitles_outlined, color: Colors.white),
+              onSelected: (v) {
+                if (v == 'sub') return _pickTrack(isSubtitle: true);
+                if (v == 'aud') return _pickTrack(isSubtitle: false);
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'sub', child: Text('字幕轨', style: TextStyle(color: Colors.white))),
+                PopupMenuItem(value: 'aud', child: Text('音轨', style: TextStyle(color: Colors.white))),
+              ],
+            ),
+            IconButton(
+              tooltip: '选集',
+              onPressed: items.length > 1 ? _showPlaylist : null,
+              icon: Icon(Icons.playlist_play,
+                  color: items.length > 1 ? Colors.white : Colors.white24),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _iconButton(IconData icon, VoidCallback onTap, {String? tooltip}) {
+    return IconButton(
+      tooltip: tooltip,
+      onPressed: onTap,
+      icon: Icon(icon, color: Colors.white),
+    );
+  }
+
+  Widget _centerControls(List<MediaItem> items) {
+    return AnimatedOpacity(
+      opacity: _controlsVisible ? 1 : 0,
+      duration: const Duration(milliseconds: 180),
+      child: IgnorePointer(
+        ignoring: !_controlsVisible,
+        child: Center(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (items.length > 1)
+                IconButton(
+                  iconSize: 34,
+                  color: Colors.white,
+                  onPressed: _index > 0 ? () => _jumpTo(_index - 1) : null,
+                  icon: const Icon(Icons.skip_previous_rounded),
+                ),
+              const SizedBox(width: 12),
+              GestureDetector(
+                onTap: _togglePlay,
+                child: Container(
+                  width: 66,
+                  height: 66,
+                  decoration: const BoxDecoration(color: Colors.black38, shape: BoxShape.circle),
+                  child: Icon(
+                    _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                    size: 40,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              if (items.length > 1)
+                IconButton(
+                  iconSize: 34,
+                  color: Colors.white,
+                  onPressed: _index < items.length - 1 ? () => _jumpTo(_index + 1) : null,
+                  icon: const Icon(Icons.skip_next_rounded),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _bottomBar(List<MediaItem> items) {
+    final maxMs = _duration.inMilliseconds.toDouble();
+    final valueMs = (_scrubbing ? _scrubValue : _position.inMilliseconds.toDouble())
+        .clamp(0.0, maxMs > 0 ? maxMs : 1.0);
+
+    return _chrome(
+      align: Alignment.bottomCenter,
+      colors: const [Colors.transparent, Colors.black87],
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_isLive)
+              const Row(
+                children: [
+                  Icon(Icons.fiber_manual_record, color: Color(0xFFFF5C5C), size: 12),
+                  SizedBox(width: 6),
+                  Text('直播 / 时长未知', style: TextStyle(color: Colors.white54, fontSize: 12)),
+                ],
+              )
+            else
+              SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 2.5,
+                  activeTrackColor: const Color(0xFF6C5CE7),
+                  inactiveTrackColor: Colors.white24,
+                  thumbColor: Colors.white,
+                  overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+                  thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                ),
+                child: Slider(
+                  value: valueMs,
+                  max: maxMs > 0 ? maxMs : 1.0,
+                  onChangeStart: (v) {
+                    _hideTimer?.cancel();
+                    setState(() {
+                      _scrubbing = true;
+                      _scrubValue = v;
+                    });
+                  },
+                  onChanged: (v) => setState(() => _scrubValue = v),
+                  onChangeEnd: (v) async {
+                    final target = Duration(milliseconds: v.toInt());
+                    setState(() => _scrubbing = false);
+                    await _player.seek(target);
+                    _scheduleHide();
+                  },
+                ),
+              ),
+            Row(
+              children: [
+                Text(
+                  _isLive ? '--:--' : formatDuration(_scrubbing ? Duration(milliseconds: _scrubValue.toInt()) : _position),
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+                const Text(' / ', style: TextStyle(color: Colors.white38, fontSize: 12)),
+                Text(
+                  _isLive ? '直播' : formatDuration(_duration),
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+                const Spacer(),
+                IconButton(
+                  tooltip: '音量',
+                  iconSize: 20,
+                  onPressed: () => _setVolume(_volume > 0 ? 0 : 100),
+                  icon: Icon(
+                    _volume <= 0
+                        ? Icons.volume_off
+                        : _volume < 50
+                            ? Icons.volume_down
+                            : Icons.volume_up,
+                    color: Colors.white,
+                  ),
+                ),
+                IconButton(
+                  tooltip: _isFav ? '取消收藏' : '收藏',
+                  iconSize: 20,
+                  onPressed: () async {
+                    final wasFav = _isFav;
+                    await LibraryState.of(context, listen: false).toggleFavorite(_current);
+                    if (!mounted) return;
+                    setState(() => _favOverride = !wasFav);
+                    _showFlash(wasFav ? '已取消收藏' : '已收藏');
+                  },
+                  icon: Icon(
+                    _isFav ? Icons.favorite : Icons.favorite_border,
+                    color: _isFav ? const Color(0xFFFF5C7A) : Colors.white,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _errorOverlay() {
+    return Container(
+      color: Colors.black87,
+      alignment: Alignment.center,
+      padding: const EdgeInsets.all(32),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.error_outline, color: Color(0xFFFF6B6B), size: 44),
+          const SizedBox(height: 14),
+          const Text('播放失败', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          Text(
+            _error!,
+            textAlign: TextAlign.center,
+            maxLines: 6,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Colors.white54, fontSize: 12, height: 1.5),
+          ),
+          const SizedBox(height: 8),
+          SelectableText(
+            _current.mediaUrl,
+            style: const TextStyle(color: Colors.white30, fontSize: 11),
+          ),
+          const SizedBox(height: 20),
+          Wrap(
+            spacing: 10,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => _open(_index, resume: false),
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('重试'),
+              ),
+              FilledButton.icon(
+                onPressed: () => Navigator.of(context).maybePop(),
+                icon: const Icon(Icons.close, size: 18),
+                label: const Text('返回'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ pickers
+
+  /// media_kit 会在轨道列表头部塞 `auto` / `no` 两个伪轨道，
+  /// 直接渲染出来会出现两个没意义的选项，这里过滤掉。
+  List<T> _realTracks<T extends Track>(List<T> all) =>
+      all.where((t) => t.id != 'auto' && t.id != 'no' && t.id != null).toList();
+
+  Future<void> _pickRate() async {
+    const rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+    // 不用 RadioListTile：它的 groupValue/onChanged 在新版 Flutter 里已废弃，
+    // 换成 RadioGroup 才能消警告，这里直接用普通 ListTile 更省事。
+    final v = await showModalBottomSheet<double>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: Text('播放速度', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+            ),
+            for (final r in rates)
+              ListTile(
+                dense: true,
+                title: Text('${r}×',
+                    style: TextStyle(
+                      color: r == _rate ? const Color(0xFF6C5CE7) : Colors.white,
+                      fontWeight: r == _rate ? FontWeight.w600 : FontWeight.normal,
+                    )),
+                trailing: r == _rate ? const Icon(Icons.check, size: 18, color: Color(0xFF6C5CE7)) : null,
+                onTap: () => Navigator.of(ctx).pop(r),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (v == null) return;
+    await _player.setRate(v);
+    if (!mounted) return;
+    setState(() => _rate = v);
+  }
+
+  Future<void> _pickTrack({required bool isSubtitle}) async {
+    final tracks = isSubtitle ? _realTracks(_tracks.subtitle) : _realTracks(_tracks.audio);
+    final current = isSubtitle ? _player.state.track.subtitle : _player.state.track.audio;
+    final currentId = current.id;
+
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Text(isSubtitle ? '字幕' : '音轨',
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+            ),
+            ListTile(
+              dense: true,
+              leading: const Icon(Icons.tune, color: Colors.white54, size: 18),
+              title: Text(isSubtitle ? '关闭字幕' : '自动选择',
+                  style: const TextStyle(color: Colors.white70)),
+              onTap: () => Navigator.of(ctx).pop(-1),
+            ),
+            if (tracks.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: Text('这个源没有内嵌的可选轨道',
+                    style: TextStyle(color: Colors.white38, fontSize: 12)),
+              ),
+            for (var i = 0; i < tracks.length; i++)
+              ListTile(
+                dense: true,
+                leading: Icon(
+                  tracks[i].id == currentId ? Icons.radio_button_checked : Icons.radio_button_off,
+                  size: 18,
+                  color: tracks[i].id == currentId ? const Color(0xFF6C5CE7) : Colors.white30,
+                ),
+                title: Text(
+                  _trackLabel(tracks[i], i),
+                  style: TextStyle(
+                    color: tracks[i].id == currentId ? const Color(0xFF6C5CE7) : Colors.white,
+                    fontSize: 14,
+                  ),
+                ),
+                subtitle: tracks[i].language != null && tracks[i].language!.isNotEmpty
+                    ? Text(tracks[i].language!,
+                        style: const TextStyle(color: Colors.white38, fontSize: 11))
+                    : null,
+                onTap: () => Navigator.of(ctx).pop(i),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+
+    if (picked == null || !mounted) return;
+    if (picked == -1) {
+      if (isSubtitle) {
+        await _player.setSubtitleTrack(SubtitleTrack.no());
+      } else {
+        await _player.setAudioTrack(AudioTrack.auto());
+      }
+      return;
+    }
+    final t = tracks[picked];
+    final id = t.id ?? '${picked + 1}';
+    if (isSubtitle) {
+      await _player.setSubtitleTrack(SubtitleTrack.uri(id));
+    } else {
+      await _player.setAudioTrack(AudioTrack.uri(id));
+    }
+  }
+
+  static String _trackLabel(Track t, int i) {
+    final title = t.title;
+    if (title != null && title.isNotEmpty) return title;
+    final lang = t.language;
+    if (lang != null && lang.isNotEmpty) return lang;
+    return '轨道 ${i + 1}';
+  }
+
+  void _showPlaylist() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.6,
+          child: Column(
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(14),
+                child: Text('选集', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+              ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: widget.items.length,
+                  itemBuilder: (_, i) {
+                    final it = widget.items[i];
+                    final active = i == _index;
+                    return ListTile(
+                      dense: true,
+                      leading: Icon(
+                        active ? Icons.play_arrow_rounded : Icons.movie_outlined,
+                        color: active ? const Color(0xFF6C5CE7) : Colors.white30,
+                      ),
+                      title: Text(
+                        it.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: active ? const Color(0xFF6C5CE7) : Colors.white,
+                          fontWeight: active ? FontWeight.w600 : FontWeight.normal,
+                          fontSize: 14,
+                        ),
+                      ),
+                      trailing: it.hasProgress
+                          ? Text(formatProgress(it.progressMs, it.durationMs),
+                              style: const TextStyle(color: Colors.white30, fontSize: 11))
+                          : null,
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        _jumpTo(i);
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

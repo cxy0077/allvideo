@@ -1,0 +1,33 @@
+# Flutter / Dart
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+pubspec.lock
+
+# 平台目录由 tool/setup.sh 通过 `flutter create .` 生成，不入库
+android/
+ios/
+windows/
+linux/
+macos/
+web/
+
+# 备份
+lib.bak/
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# 本地数据（永远不要提交）
+*.db
+*.sqlite
+*.m3u
+*.m3u8

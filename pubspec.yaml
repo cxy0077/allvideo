@@ -1,0 +1,35 @@
+name: allvideo
+description: 本地优先的跨平台视频播放器 —— 无账号、无后端、数据全部留在本机。
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+  # 播放内核：libmpv 封装，支持 HLS / DASH / MKV / 本地文件 / 多音轨 / 内挂字幕
+  media_kit: ^1.1.10
+  media_kit_video: ^1.2.4
+  media_kit_libs_android_video: ^1.3.0
+  media_kit_libs_windows_video: ^1.0.9
+
+  # 本地存储：Android/iOS 走 sqflite，Windows/Linux 走 ffi，同一份 schema
+  sqflite: ^2.3.3
+  sqflite_common_ffi: ^2.3.3
+  path_provider: ^2.1.3
+  path: ^1.9.0
+
+  # 选本地文件 / 文件夹
+  file_picker: ^8.0.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

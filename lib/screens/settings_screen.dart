@@ -1,0 +1,192 @@
+import 'dart:ui' show FontFeature;
+
+import 'package:flutter/material.dart';
+
+import '../core/theme.dart';
+import '../state/library_state.dart';
+
+class SettingsScreen extends StatelessWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('设置')),
+      body: _SettingsBody(state: LibraryState.of(context)),
+    );
+  }
+}
+
+class _SettingsBody extends StatelessWidget {
+  const _SettingsBody({required this.state});
+  final LibraryState state;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+      children: [
+        _SectionLabel('播放'),
+        _Card(
+          children: [
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              value: state.autoplayNext,
+              onChanged: state.setAutoplayNext,
+              title: const Text('自动连播', style: _titleStyle),
+              subtitle: const Text('一集放完自动接下一集', style: _subtitleStyle),
+            ),
+            const Divider(height: 1, color: Colors.white10),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              title: const Text('续播判定', style: _titleStyle),
+              subtitle: Text('离结尾不足 ${state.resumeThresholdSec} 秒时视为看完，下次从头播',
+                  style: _subtitleStyle),
+              trailing: SizedBox(
+                width: 140,
+                child: Slider(
+                  value: state.resumeThresholdSec.toDouble(),
+                  min: 10,
+                  max: 300,
+                  divisions: 29,
+                  label: '${state.resumeThresholdSec}s',
+                  onChanged: (v) => state.setResumeThreshold(v.round()),
+                ),
+              ),
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 20),
+        _SectionLabel('数据'),
+        _Card(
+          children: [
+            _StatRow(label: '条目', value: '${state.items.length}'),
+            const Divider(height: 1, color: Colors.white10),
+            _StatRow(label: '源', value: '${state.sources.length}'),
+            const Divider(height: 1, color: Colors.white10),
+            _StatRow(
+              label: '已收藏',
+              value: '${state.items.where((e) => e.favorite).length}',
+            ),
+            const Divider(height: 1, color: Colors.white10),
+            _StatRow(
+              label: '看过',
+              value: '${state.items.where((e) => e.lastPlayedAt != null).length}',
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 12),
+        _Card(
+          children: [
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              leading: const Icon(Icons.delete_forever, color: Color(0xFFFF6B6B)),
+              title: const Text('清除全部数据',
+                  style: TextStyle(color: Color(0xFFFF6B6B), fontSize: 15)),
+              subtitle: const Text('删掉所有源、条目、收藏和观看进度', style: _subtitleStyle),
+              onTap: () => _confirmWipe(context),
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 20),
+        _SectionLabel('关于'),
+        _Card(
+          children: const [
+            ListTile(
+              contentPadding: EdgeInsets.symmetric(horizontal: 16),
+              title: Text('AllVideo', style: _titleStyle),
+              subtitle: Text(
+                'v0.1.0\n\n'
+                '本地优先的视频播放器。没有账号体系，没有后端服务器，'
+                '不采集也不上传任何用户数据 —— 库、收藏、观看进度全部只存在这台设备的一个 '
+                'SQLite 文件里，卸载即清空。\n\n'
+                '播放内核是 mpv（libmpv），支持 HLS / DASH / MKV / 多音轨 / 内挂字幕。\n\n'
+                '请只播放你有权访问的内容。',
+                style: TextStyle(color: Colors.white38, fontSize: 12.5, height: 1.7),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Future<void> _confirmWipe(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: const Text('清除全部数据？'),
+        content: const Text('所有源、条目、收藏和观看进度都会被删除，无法恢复。',
+            style: TextStyle(color: Colors.white54, height: 1.6)),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFFF5C5C)),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('全部删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await state.wipeAll();
+    messenger.showSnackBar(const SnackBar(content: Text('已清空')));
+  }
+}
+
+const _titleStyle = TextStyle(color: Colors.white, fontSize: 15);
+const _subtitleStyle = TextStyle(color: Colors.white38, fontSize: 12.5);
+
+class _SectionLabel extends StatelessWidget {
+  const _SectionLabel(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 0, 0, 8),
+        child: Text(text.toUpperCase(),
+            style: const TextStyle(
+              color: Color(0xFF9C8FFF),
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.2,
+            )),
+      );
+}
+
+class _Card extends StatelessWidget {
+  const _Card({required this.children});
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        decoration: BoxDecoration(color: kSurfaceColor, borderRadius: kCardRadius),
+        child: Column(children: children),
+      );
+}
+
+class _StatRow extends StatelessWidget {
+  const _StatRow({required this.label, required this.value});
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        child: Row(
+          children: [
+            Text(label, style: _titleStyle),
+            const Spacer(),
+            Text(value,
+                style: const TextStyle(
+                    color: Colors.white54, fontSize: 14, fontFeatures: [FontFeature.tabularFigures()])),
+          ],
+        ),
+      );
+}

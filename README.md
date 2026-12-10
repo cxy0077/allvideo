@@ -1,0 +1,175 @@
+# AllVideo
+
+本地优先的跨平台视频播放器。**没有账号、没有后端服务器、不上传任何数据** —— 媒体库、收藏、观看进度全部只存在这台设备的一个 SQLite 文件里，卸载即清空。
+
+播放内核是 mpv（libmpv），支持 HLS / DASH / MKV / 多音轨 / 内嵌字幕 / 倍速。
+
+> 请只播放你有权访问的内容：你自己买的、自己录的、公有领域的、CC 协议的、你订阅的服务发给你的播放列表、你局域网 NAS 上的文件。
+
+---
+
+## 拿到 APK
+
+### 路子 A：GitHub Actions 云端出包（本机零安装，推荐）
+
+你机器上现在没有 Flutter、没有 Android SDK，Java 还是 1.8（Android Gradle Plugin 要 17+）。云端构建能绕开这一切。
+
+```bash
+cd d:\workSpace\allVideo
+git init -b main
+git add .
+git commit -m "init: AllVideo 本地优先播放器"
+
+# 在 GitHub 上新建一个空仓库（不要勾 README / .gitignore），然后：
+git remote add origin https://github.com/<你的用户名>/allvideo.git
+git push -u origin main
+```
+
+推上去之后 workflow 会自动跑。几分钟后：
+
+**仓库页面 → Actions → 点最新那次运行 → 页面底部 Artifacts → 下载 `allvideo-android-apk`**
+
+解压得到：
+
+| 文件 | 装哪 |
+|---|---|
+| `app-arm64-v8a-release.apk` | **绝大多数手机装这个** |
+| `app-armeabi-v7a-release.apk` | 老的 32 位设备 |
+| `app-x86_64-release.apk` | 安卓模拟器 |
+| `app-release.apk` | 通用包，三个架构都塞进去了，体积最大 |
+
+传到手机点开安装即可（需要在系统设置里允许「安装未知来源应用」）。
+
+### 路子 B：本地构建
+
+先装工具链（JDK 17 + Android SDK + Flutter，全程不需要管理员权限，也不碰你系统里已有的 Java 8）：
+
+```powershell
+cd d:\workSpace\allVideo
+powershell -ExecutionPolicy Bypass -File tool\install-windows.ps1
+```
+
+默认装到 `D:\dev`，想换地方加 `-Root E:\devtool`。**装完必须关掉终端重开一个**，环境变量才生效。
+
+然后生成 APK：
+
+```bash
+bash tool/setup.sh
+flutter build apk --release --split-per-abi
+```
+
+产物在 `build/app/outputs/flutter-apk/`。
+
+首次构建要下 Gradle 和一堆依赖，慢是正常的，10 分钟以内都算合理。之后再构建就是增量了。
+
+---
+
+## 工程是怎么组织的
+
+```
+lib/
+├── main.dart                 启动入口，MediaKit.ensureInitialized()
+├── app.dart                  MaterialApp + 底部三 tab 外壳
+├── core/
+│   ├── database.dart         SQLite 单例，schema 建表
+│   ├── theme.dart            暗色主题
+│   ├── format.dart           时长 / 相对时间 / 标题格式化（不引 intl）
+│   └── nav.dart              进播放页、长按条目的操作菜单
+├── models/models.dart        Source / MediaItem + 稳定 ID 计算
+├── data/
+│   ├── m3u.dart              M3U 解析器
+│   └── repository.dart       所有落盘读写的唯一入口
+├── state/library_state.dart  ChangeNotifier + InheritedNotifier（没用 provider）
+├── screens/
+│   ├── home_screen.dart      媒体库：搜索 / 筛选 / 继续观看 / 网格与列表
+│   ├── sources_screen.dart   源的增删刷新
+│   ├── settings_screen.dart  自动连播、续播判定、清数据
+│   └── player_screen.dart    播放器本体
+└── widgets/media_card.dart   卡片 / 列表行 / 进度条 / 空状态
+```
+
+`android/`、`windows/` 这些平台目录**不入 git**（见 `.gitignore`）—— 它们完全由 Flutter 版本决定，入库只会带来没完没了的冲突。每次需要时 `bash tool/setup.sh` 重新生成，脚本会顺带打好 Android 权限和 minSdk 的补丁。
+
+---
+
+## 三种源
+
+| 类型 | 说明 |
+|---|---|
+| **播放列表地址** | 一个 http(s) 的 M3U / M3U8 / TXT 链接，App 拉下来解析入库 |
+| **本地播放列表文件** | 选一个 `.m3u` / `.m3u8` / `.txt` 文件 |
+| **扫描本地文件夹** | 把目录（含子目录）里的视频文件建成一个源 |
+
+解析支持标准 M3U 扩展属性：
+
+```
+#EXTM3U
+#EXTINF:-1 tvg-logo="https://x/logo.png" group-title="央视",CCTV-1 综合
+#EXTVLCOPT:http-user-agent=Mozilla/5.0
+#EXTVLCOPT:http-referrer=https://x.com
+https://x.com/stream.m3u8
+```
+
+`#EXTVLCOPT:http-*` 会被转成 mpv 认的请求头（`http-user-agent` → `user-agent`，`http-referrer` → `referrer`）。很多源不带 UA 直接返回 403，这个转换是必需的。
+
+**重复导入同一个地址不会让条目翻倍** —— 条目 ID 由 `源ID + 媒体地址` 做 FNV-1a 哈希得到，是稳定的；刷新时只更新标题和封面，观看进度和收藏原样保留。
+
+---
+
+## 播放页
+
+- 单击画面 → 显隐控制条（4 秒无操作自动隐藏）
+- 双击左 / 右三分之一 → 快退 / 快进 10 秒
+- 双击中间 → 播放 / 暂停
+- 右半屏上下拖动 → 音量
+- 拖动进度条 → 跳转（直播流无时长，进度条自动换成「直播」标记）
+- 顶栏：倍速 / 字幕轨 / 音轨 / 选集
+- 底栏：音量静音 / 收藏
+
+Windows 上还支持键盘：`空格` 或 `K` 播放暂停，`←` `→` 快退快进，`↑` `↓` 音量，`Esc` 退出。
+
+**续播**：播放中每 5 秒存一次进度，退出时再存一次。下次打开自动跳到上次位置 —— 但如果已经播到离结尾不足「续播判定」秒数（设置里可调，默认 20 秒），就当成看完了，从头播。
+
+---
+
+## 签名
+
+`flutter build apk --release` 默认用 **debug 密钥**签 release 包。自己手机装完全没问题，但**不能上传到应用商店**。
+
+要正式签名：
+
+```bash
+keytool -genkey -v -keystore allvideo.jks -keyalg RSA -keysize 2048 -validity 10000 -alias allvideo
+```
+
+然后建 `android/key.properties`（**这个文件已经被 gitignore，别提交**）：
+
+```properties
+storePassword=你的密码
+keyPassword=你的密码
+keyAlias=allvideo
+storeFile=/绝对路径/allvideo.jks
+```
+
+Flutter 的 gradle 模板检测到这个文件就会自动改用正式签名。
+
+---
+
+## 数据存在哪
+
+| 平台 | 位置 |
+|---|---|
+| Android | `/data/data/com.allvideo.allvideo/app_flutter/allvideo.db` |
+| Windows | `%APPDATA%\com\allvideo\allvideo\allvideo.db` |
+
+就一个文件。删掉它就是恢复出厂。
+
+---
+
+## 下一步
+
+- iOS / macOS：`PLATFORMS=ios,macos bash tool/setup.sh`，但 iOS 需要 Mac 和开发者证书
+- Windows 桌面端：`flutter build windows --release`（`media_kit_libs_windows_video` 已经在依赖里了）
+- 外挂字幕文件（`.srt` / `.ass`）加载
+- 播放页亮度手势（需要额外插件）
+- 按剧集名自动分组（`第01集` / `E01` 识别）

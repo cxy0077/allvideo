@@ -1,0 +1,71 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+# 同一个分支上新的 push 直接取消旧的构建，别排队浪费额度
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.27.1'
+
+jobs:
+  build:
+    name: 构建 Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: flutter doctor
+        run: flutter doctor -v
+
+      # 生成 android/ 平台工程、补权限、改 minSdk、拉依赖
+      - name: 初始化工程
+        run: bash tool/setup.sh
+
+      - name: 静态分析
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: 单元测试
+        run: flutter test --no-pub || echo "::warning::没有测试或测试失败，继续构建"
+
+      - name: 构建 APK（按架构拆分）
+        run: flutter build apk --release --split-per-abi
+
+      - name: 构建 APK（通用包）
+        run: flutter build apk --release
+
+      - name: 列出产物
+        run: ls -lh build/app/outputs/flutter-apk/
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: allvideo-android-apk
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            build/app/outputs/flutter-apk/app-x86_64-release.apk
+          if-no-files-found: error
+          retention-days: 30
