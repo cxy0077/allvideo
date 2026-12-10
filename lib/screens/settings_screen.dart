@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../core/theme.dart';
+import '../screens/api_log_screen.dart';
 import '../state/library_state.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -85,6 +86,23 @@ class _SettingsBody extends StatelessWidget {
                   style: TextStyle(color: Color(0xFFFF6B6B), fontSize: 15)),
               subtitle: const Text('删掉所有源、条目、收藏和观看进度', style: _subtitleStyle),
               onTap: () => _confirmWipe(context),
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 20),
+        _SectionLabel('调试'),
+        _Card(
+          children: [
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              leading: const Icon(Icons.bug_report_outlined, color: Colors.white54),
+              title: const Text('接口调试日志', style: _titleStyle),
+              subtitle: const Text('本 App 发出的请求、状态码、耗时和原始返回。纯内存，杀进程即清空',
+                  style: _subtitleStyle),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const ApiLogScreen()),
+              ),
             ),
           ],
         ),

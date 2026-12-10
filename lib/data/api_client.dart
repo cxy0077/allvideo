@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../models/api_source.dart';
+import 'api_log.dart';
 import 'schema_sniffer.dart';
 
 class ApiResult {
@@ -11,17 +12,29 @@ class ApiResult {
   bool get ok => error == null;
 }
 
+class _Fetched {
+  const _Fetched({
+    required this.json,
+    required this.raw,
+    required this.statusCode,
+    required this.truncated,
+  });
+  final Object? json;
+  final String raw;
+  final int statusCode;
+  final bool truncated;
+}
+
 /// 自定义 API 源的 HTTP 层。
 ///
-/// 这里刻意不做任何站点特化：只负责「把响应拿回来、解成 JSON、交给
-/// [SchemaSniffer] 猜」。响应是 JSONP、带 BOM、或者前后有空白都尽量兼容，
-/// 因为用户填进来的接口质量参差不齐。
+/// 不做任何站点特化：只负责「把响应拿回来、解成 JSON、交给 [SchemaSniffer] 猜」。
+/// 每次请求都会记进 [ApiLog]（设置里的「接口调试日志」能看到原始返回），
+/// 方便配源时对着响应填手动映射。
 class ApiClient {
   static const _kUa =
       'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
 
-  /// GET 一个接口并解码成 JSON 结构。失败直接抛，调用方负责转成错误文案。
-  static Future<Object?> fetchJson(String url) async {
+  static Future<_Fetched> _fetch(String url) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
       final req = await client.getUrl(Uri.parse(url));
@@ -30,11 +43,19 @@ class ApiClient {
       req.followRedirects = true;
       req.maxRedirects = 5;
       final res = await req.close();
+      final text = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
       if (res.statusCode != 200) {
         throw HttpException('HTTP ${res.statusCode}');
       }
-      final text = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
-      return jsonDecode(_normalize(text));
+      final truncated = text.length > ApiLog.maxBodyChars;
+      // 存截断副本用于展示，解码用全文 —— 截断处很可能砍在 token 中间
+      final raw = truncated ? '${text.substring(0, ApiLog.maxBodyChars)}\n…（已截断）' : text;
+      return _Fetched(
+        json: jsonDecode(_normalize(text)),
+        raw: raw,
+        statusCode: res.statusCode,
+        truncated: truncated,
+      );
     } finally {
       client.close(force: true);
     }
@@ -56,34 +77,73 @@ class ApiClient {
     return t;
   }
 
+  static String _messageFor(Object e) {
+    if (e is FormatException) {
+      return '接口返回的不是 JSON（可能是 HTML 页面或 XML）。这个引擎只认 JSON。';
+    }
+    if (e is SocketException) return '网络不可达：${e.message}';
+    if (e is HttpException) return '请求失败：${e.message}';
+    return '请求失败：$e';
+  }
+
   /// 搜索。返回统一模型列表；认不出来就给一条能指导下一步的错误。
-  static Future<ApiResult> search(ApiSourceConfig cfg, String baseUrl, String query) async {
+  static Future<ApiResult> search(
+    ApiSourceConfig cfg,
+    String baseUrl,
+    String query, {
+    String? sourceName,
+  }) async {
     final url = cfg.buildSearchUrl(baseUrl, query);
-    Object? json;
+    final sw = Stopwatch()..start();
+
+    _Fetched? fetched;
+    Object? caught;
     try {
-      json = await fetchJson(url);
-    } on FormatException {
-      return ApiResult(const [], error: '接口返回的不是 JSON（可能是 HTML 页面或 XML）。这个引擎只认 JSON。');
-    } on SocketException catch (e) {
-      return ApiResult(const [], error: '网络不可达：${e.message}');
-    } on HttpException catch (e) {
-      return ApiResult(const [], error: '请求失败：${e.message}');
+      fetched = await _fetch(url);
     } catch (e) {
-      return ApiResult(const [], error: '请求失败：$e');
+      caught = e;
+    }
+    sw.stop();
+
+    if (caught != null) {
+      ApiLog.instance.add(ApiLogEntry(
+        at: DateTime.now(),
+        url: url,
+        purpose: ApiLogPurpose.search,
+        sourceName: sourceName,
+        elapsed: sw.elapsed,
+        error: '$caught',
+      ));
+      return ApiResult(const [], error: _messageFor(caught));
     }
 
-    final items = SchemaSniffer.findItems(json);
+    final f = fetched!;
+    final items = SchemaSniffer.findItems(f.json);
     final unified = <UnifiedMedia>[];
     for (var i = 0; i < items.length; i++) {
       final u = SchemaSniffer.toUnified(items[i], config: cfg, index: i);
       if (u != null) unified.add(u);
     }
 
+    ApiLog.instance.add(ApiLogEntry(
+      at: DateTime.now(),
+      url: url,
+      purpose: ApiLogPurpose.search,
+      sourceName: sourceName,
+      statusCode: f.statusCode,
+      elapsed: sw.elapsed,
+      rawBody: f.raw,
+      truncated: f.truncated,
+      itemsFound: unified.length,
+      titles: unified.take(10).map((e) => e.title).toList(),
+    ));
+
     if (unified.isEmpty) {
       return ApiResult(
         const [],
-        error: '接口有响应，但没认出一条媒体条目。'
-            '返回结构可能太特殊，去源配置里用「手动映射」指定 title / plays 字段。',
+        error: '接口有响应，但没认出一条媒体条目。返回结构可能太特殊，'
+            '去源配置里用「手动映射」指定 title / plays 字段。'
+            '原始返回在 设置 → 接口调试日志 里看。',
       );
     }
     return ApiResult(unified);
@@ -91,22 +151,55 @@ class ApiClient {
 
   /// 搜索结果没带播放地址时，用详情接口再取一次并合并进来。
   /// 任何一步失败都原样返回 [m]，让用户至少能看到标题。
-  static Future<UnifiedMedia> detail(ApiSourceConfig cfg, String baseUrl, UnifiedMedia m) async {
+  static Future<UnifiedMedia> detail(
+    ApiSourceConfig cfg,
+    String baseUrl,
+    UnifiedMedia m, {
+    String? sourceName,
+  }) async {
     if (m.hasPlays) return m;
     final url = cfg.buildDetailUrl(baseUrl, m.id);
     if (url == null) return m;
 
-    Object? json;
+    final sw = Stopwatch()..start();
+    _Fetched? fetched;
+    Object? caught;
     try {
-      json = await fetchJson(url);
-    } catch (_) {
+      fetched = await _fetch(url);
+    } catch (e) {
+      caught = e;
+    }
+    sw.stop();
+
+    if (caught != null) {
+      ApiLog.instance.add(ApiLogEntry(
+        at: DateTime.now(),
+        url: url,
+        purpose: ApiLogPurpose.detail,
+        sourceName: sourceName,
+        elapsed: sw.elapsed,
+        error: '$caught',
+      ));
       return m;
     }
 
-    final item = SchemaSniffer.firstItemLike(json);
-    if (item == null) return m;
+    final f = fetched!;
+    final item = SchemaSniffer.firstItemLike(f.json);
+    final u = item == null ? null : SchemaSniffer.toUnified(item, config: cfg);
 
-    final u = SchemaSniffer.toUnified(item, config: cfg);
+    ApiLog.instance.add(ApiLogEntry(
+      at: DateTime.now(),
+      url: url,
+      purpose: ApiLogPurpose.detail,
+      sourceName: sourceName,
+      statusCode: f.statusCode,
+      elapsed: sw.elapsed,
+      rawBody: f.raw,
+      truncated: f.truncated,
+      itemsFound: u != null && u.hasPlays ? u.plays.length : 0,
+      titles: u != null && u.hasPlays ? u.plays.map((e) => e.label).toList() : const [],
+    ));
+
     if (u == null || !u.hasPlays) return m;
 
     return m.copyWith(

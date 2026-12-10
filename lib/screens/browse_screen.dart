@@ -67,7 +67,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
     });
 
     final cfg = ApiSourceConfig.decode(src.configJson);
-    final r = await ApiClient.search(cfg, src.location, q);
+    final r = await ApiClient.search(cfg, src.location, q, sourceName: src.name);
 
     if (!mounted) return;
     setState(() {
@@ -86,7 +86,12 @@ class _BrowseScreenState extends State<BrowseScreen> {
     setState(() => _openingId = m.id);
     var media = m;
     if (!media.hasPlays) {
-      media = await ApiClient.detail(ApiSourceConfig.decode(src.configJson), src.location, media);
+      media = await ApiClient.detail(
+        ApiSourceConfig.decode(src.configJson),
+        src.location,
+        media,
+        sourceName: src.name,
+      );
     }
     if (!mounted) return;
     setState(() => _openingId = null);
