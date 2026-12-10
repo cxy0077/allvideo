@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../data/repository.dart';
+import '../models/api_source.dart';
 import '../models/models.dart';
 
 enum LibraryFilter { all, favorite, history, unwatched }
@@ -191,8 +192,22 @@ class LibraryState extends ChangeNotifier {
     await Future.wait([reloadItems(), reloadSources()]);
   }
 
-  Future<void> setAutoplayNext(bool v) async {
-    _autoplayNext = v;
+  Future<Source> addApiSource({
+    required String name,
+    required String baseUrl,
+    required ApiSourceConfig config,
+  }) async {
+    final s = await repository.addApiSource(name: name, baseUrl: baseUrl, config: config);
+    await reloadSources();
+    return s;
+  }
+
+  Future<void> updateApiSource(String id, {String? name, ApiSourceConfig? config}) async {
+    await repository.updateApiSource(id, name: name, config: config);
+    await reloadSources();
+  }
+
+  Future<void> setAutoplayNext(bool v) async {    _autoplayNext = v;
     notifyListeners();
     await repository.setBool('autoplay_next', v);
   }

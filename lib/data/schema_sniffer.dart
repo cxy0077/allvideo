@@ -129,7 +129,7 @@ class SchemaSniffer {
         } else if (_isTitleish(v)) {
           hasTitle = true;
         }
-      } else if (v is List && v.any((x) => x is String && looksLikeUrl(x as String))) {
+      } else if (v is List && v.any((x) => x is String && looksLikeUrl(x))) {
         hasUrl = true;
         hasPlay = true;
       }
@@ -174,7 +174,7 @@ class SchemaSniffer {
 
     final group = _readString(item, ov['group'], (k, v) => _groupKeys.hasMatch(k) && v.trim().length <= 30);
 
-    var plays = parsePlays(_readRaw(item, ov['plays'], (k, v) => _playKeys.hasMatch(k)));
+    var plays = parsePlays(_readRaw(item, ov['plays'], (k) => _playKeys.hasMatch(k)));
 
     // 播放字段没命中时，退一步：任何「值里带一堆 URL」的字段都当成播放地址
     if (plays.isEmpty) {
