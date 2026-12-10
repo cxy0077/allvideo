@@ -66,7 +66,29 @@ for f in android/app/build.gradle android/app/build.gradle.kts; do
   [[ -f "$f" ]] || continue
   sed -i 's/minSdkVersion flutter\.minSdkVersion/minSdkVersion 21/' "$f"
   sed -i 's/minSdk = flutter\.minSdkVersion/minSdk = 21/' "$f"
-  echo "    * $f: minSdk -> 21"
+
+  # media_kit_libs_android_video / media_kit_video 明确要求 compileSdk 36。
+  # 低于 36 时 Gradle 只会警告，但某些 AGP 组合会直接失败，所以抬上去。
+  sed -i 's/compileSdk = flutter\.compileSdkVersion/compileSdk = 36/' "$f"
+  sed -i 's/compileSdkVersion flutter\.compileSdkVersion/compileSdkVersion 36/' "$f"
+  sed -i -E 's/compileSdk = 3[0-5]\b/compileSdk = 36/' "$f"
+  sed -i -E 's/compileSdkVersion 3[0-5]\b/compileSdkVersion 36/' "$f"
+  echo "    * $f: minSdk -> 21, compileSdk -> 36"
+done
+
+# screen_brightness_android（media_kit_video 的传递依赖，甩不掉）在 build.gradle.kts
+# 里用了 Kotlin 2.x 才引入的 compilerOptions {} DSL。Kotlin 1.8/1.9 会在 Gradle
+# configure 阶段抛 KotlinAndroidProjectExtension.compilerOptions(Function1) 然后整个构建挂掉。
+#
+# 只在检测到 1.x 时才抬到 2.1.0；Flutter 模板已经给 2.x 的话这里是空操作。
+# 用 /addr/ s/// 把替换限制在含 kotlin 插件 id 的那一行 —— 否则会把同一文件里
+# flutter-plugin-loader 的 version "1.0.0" 也一起改掉。
+for f in android/settings.gradle android/settings.gradle.kts; do
+  [[ -f "$f" ]] || continue
+  if grep -qE 'org\.jetbrains\.kotlin\.android.*version "1\.' "$f"; then
+    sed -i -E '/org\.jetbrains\.kotlin\.android/ s/version "1\.[0-9]+(\.[0-9]+)?"/version "2.1.0"/' "$f"
+    echo "    * $f: Kotlin 1.x -> 2.1.0"
+  fi
 done
 
 echo "==> [4/4] flutter pub get"

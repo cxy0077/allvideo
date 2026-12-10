@@ -11,8 +11,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  FLUTTER_VERSION: '3.27.1'
+# 注意：这里刻意不钉 Flutter 版本。
+# media_kit / media_kit_video 要求 compileSdk 36，其传递依赖 screen_brightness_android
+# 用了 Kotlin 2.x 才有的 compilerOptions {} DSL。Flutter 的 AGP / Gradle / Kotlin /
+# compileSdk 是一整套互相咬合的矩阵，单独 sed 抬其中一项会把咬合搞坏
+# （compileSdk 36 配 AGP 8.1 会直接拒绝）。用最新 stable 让它自带一套自洽的新矩阵，
+# 比手工凑版本可靠得多。
 
 jobs:
   build:
@@ -32,16 +36,28 @@ jobs:
       - name: 安装 Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
 
       - name: flutter doctor
         run: flutter doctor -v
 
-      # 生成 android/ 平台工程、补权限、改 minSdk、拉依赖
+      # 生成 android/ 平台工程、补权限、改 minSdk/compileSdk、拉依赖
       - name: 初始化工程
         run: bash tool/setup.sh
+
+      # 构建再失败时，靠这一步的输出定位到底是哪个版本没对上
+      - name: 打印实际解析到的构建工具链版本
+        run: |
+          flutter --version
+          echo "----- android/settings.gradle(.kts) -----"
+          cat android/settings.gradle 2>/dev/null || true
+          cat android/settings.gradle.kts 2>/dev/null || true
+          echo "----- android/app/build.gradle(.kts) android{} 段 -----"
+          sed -n '/^android *{/,/^}/p' android/app/build.gradle 2>/dev/null || true
+          sed -n '/^android *{/,/^}/p' android/app/build.gradle.kts 2>/dev/null || true
+          echo "----- gradle wrapper -----"
+          grep distributionUrl android/gradle/wrapper/gradle-wrapper.properties
 
       - name: 静态分析
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
