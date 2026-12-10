@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'core/theme.dart';
+import 'screens/browse_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/sources_screen.dart';
@@ -35,7 +36,12 @@ class _ShellScreenState extends State<ShellScreen> {
     return Scaffold(
       body: IndexedStack(
         index: _tab,
-        children: const [HomeScreen(), SourcesScreen(), SettingsScreen()],
+        children: const [
+          HomeScreen(),
+          BrowseScreen(),
+          SourcesScreen(),
+          SettingsScreen(),
+        ],
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
@@ -45,6 +51,11 @@ class _ShellScreenState extends State<ShellScreen> {
             icon: Icon(Icons.video_library_outlined),
             selectedIcon: Icon(Icons.video_library),
             label: '媒体库',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.travel_explore_outlined),
+            selectedIcon: Icon(Icons.travel_explore),
+            label: '浏览',
           ),
           NavigationDestination(
             icon: Icon(Icons.source_outlined),

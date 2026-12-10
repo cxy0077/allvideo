@@ -5,6 +5,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../core/database.dart';
 import '../core/format.dart';
+import '../models/api_source.dart';
 import '../models/models.dart';
 import 'm3u.dart';
 
@@ -354,7 +355,15 @@ class Repository {
   }
 
   /// 刷新一个 M3U 源：重新拉一次并合并。
+  /// API 源没有「刷新」语义（它是搜索接口，不是条目清单），直接说明。
   Future<ImportOutcome> refreshSource(Source s) async {
+    if (s.kind == SourceKind.api) {
+      return ImportOutcome(
+        added: 0,
+        total: 0,
+        message: 'API 源是搜索接口，去「浏览」页搜索使用，不需要刷新',
+      );
+    }
     if (s.kind == SourceKind.folder) {
       return importFolder(s.name, s.location);
     }
@@ -370,9 +379,51 @@ class Repository {
 
   // ------------------------------------------------------------- quick adds
 
-  /// 手动加一条直链。
-  Future<MediaItem> addDirectUrl(String title, String url) async {
+  /// 添加一个自定义 API 源。配置（搜索/详情模板、手动映射）序列化进 config 列。
+  Future<Source> addApiSource({
+    required String name,
+    required String baseUrl,
+    required ApiSourceConfig config,
+  }) async {
     final db = await _db;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final s = Source(
+      id: newId(),
+      name: name.trim().isEmpty ? Uri.tryParse(baseUrl)?.host ?? baseUrl : name.trim(),
+      kind: SourceKind.api,
+      location: baseUrl.trim(),
+      addedAt: now,
+      updatedAt: now,
+      configJson: config.encode(),
+    );
+    await db.insert('sources', s.toMap());
+    return s;
+  }
+
+  /// 更新一个 API 源的配置（编辑映射时用）。
+  Future<void> updateApiSource(String id, {String? name, ApiSourceConfig? config}) async {
+    final db = await _db;
+    final patch = <String, Object?>{
+      'updated_at': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (name != null) patch['name'] = name;
+    if (config != null) patch['config'] = config.encode();
+    await db.update('sources', patch, where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// 把一批条目塞进库（已存在的跳过，保住进度和收藏）。
+  /// 浏览页打开播放前调用，这样 API 源的播放进度也能正常记录。
+  Future<void> upsertItems(List<MediaItem> items) async {
+    final db = await _db;
+    final batch = db.batch();
+    for (final it in items) {
+      batch.insert('items', it.toMap(), conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// 手动加一条直链。
+  Future<MediaItem> addDirectUrl(String title, String url) async {    final db = await _db;
     final now = DateTime.now().millisecondsSinceEpoch;
     final item = MediaItem(
       id: stableItemId('manual', url),

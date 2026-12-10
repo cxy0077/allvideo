@@ -24,6 +24,10 @@ class LibraryState extends ChangeNotifier {
 
   bool get loading => _loading;
   List<Source> get sources => _sources;
+
+  /// 「浏览」页顶栏下拉框的数据源。
+  List<Source> get apiSources =>
+      _sources.where((s) => s.kind == SourceKind.api).toList();
   String get query => _query;
   LibraryFilter get filter => _filter;
   bool get autoplayNext => _autoplayNext;

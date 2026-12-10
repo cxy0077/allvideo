@@ -274,7 +274,11 @@ class _SourceCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(11),
                 ),
                 child: Icon(
-                  source.kind == SourceKind.folder ? Icons.folder : Icons.playlist_play,
+                  source.kind == SourceKind.folder
+                      ? Icons.folder
+                      : source.kind == SourceKind.api
+                          ? Icons.cloud_outlined
+                          : Icons.playlist_play,
                   color: const Color(0xFF9C8FFF),
                   size: 22,
                 ),

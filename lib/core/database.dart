@@ -18,7 +18,7 @@ class Db {
 
   Future<Database> get database async => _db ??= await _open();
 
-  static const _version = 1;
+  static const _version = 2;
 
   Future<Database> _open() async {
     final dir = await _dataDir();
@@ -44,7 +44,8 @@ class Db {
             kind       TEXT NOT NULL,
             location   TEXT NOT NULL,
             added_at   INTEGER NOT NULL,
-            updated_at INTEGER
+            updated_at INTEGER,
+            config     TEXT
           )
         ''');
         await db.execute('''
@@ -71,6 +72,12 @@ class Db {
         await db.execute('CREATE INDEX idx_items_played ON items(last_played_at DESC)');
         await db.execute('CREATE INDEX idx_items_fav ON items(favorite)');
         await db.execute('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+      },
+      onUpgrade: (db, from, to) async {
+        // v2: API 源的接口模板 / 手动映射存在 sources.config 里
+        if (from < 2) {
+          await db.execute('ALTER TABLE sources ADD COLUMN config TEXT');
+        }
       },
     );
   }

@@ -3,7 +3,8 @@ import 'dart:math';
 
 enum SourceKind {
   m3u('播放列表', 'M3U / M3U8 / TXT'),
-  folder('本地文件夹', '扫描目录下的视频文件');
+  folder('本地文件夹', '扫描目录下的视频文件'),
+  api('API 源', '自定义 JSON 接口');
 
   const SourceKind(this.label, this.hint);
   final String label;
@@ -23,6 +24,7 @@ class Source {
     required this.addedAt,
     this.updatedAt,
     this.itemCount = 0,
+    this.configJson,
   });
 
   final String id;
@@ -35,6 +37,9 @@ class Source {
   final int? updatedAt;
   final int itemCount;
 
+  /// 仅 api 源使用：[ApiSourceConfig] 的 JSON。其它类型为 null。
+  final String? configJson;
+
   Source copyWith({String? name, int? updatedAt, int? itemCount}) => Source(
         id: id,
         name: name ?? this.name,
@@ -43,6 +48,7 @@ class Source {
         addedAt: addedAt,
         updatedAt: updatedAt ?? this.updatedAt,
         itemCount: itemCount ?? this.itemCount,
+        configJson: configJson,
       );
 
   Map<String, Object?> toMap() => {
@@ -52,6 +58,7 @@ class Source {
         'location': location,
         'added_at': addedAt,
         'updated_at': updatedAt,
+        'config': configJson,
       };
 
   factory Source.fromMap(Map<String, Object?> m, {int itemCount = 0}) => Source(
@@ -62,6 +69,7 @@ class Source {
         addedAt: (m['added_at'] as int?) ?? 0,
         updatedAt: m['updated_at'] as int?,
         itemCount: itemCount,
+        configJson: m['config'] as String?,
       );
 }
 
