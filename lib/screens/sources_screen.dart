@@ -270,7 +270,7 @@ class _SourceCard extends StatelessWidget {
                 width: 42,
                 height: 42,
                 decoration: BoxDecoration(
-                  color: const Color(0xFF6C5CE7).withValues(alpha: 0.16),
+                  color: const Color(0xFF00CC36).withValues(alpha: 0.16),
                   borderRadius: BorderRadius.circular(11),
                 ),
                 child: Icon(
@@ -279,7 +279,7 @@ class _SourceCard extends StatelessWidget {
                       : source.kind == SourceKind.api
                           ? Icons.cloud_outlined
                           : Icons.playlist_play,
-                  color: const Color(0xFF9C8FFF),
+                  color: const Color(0xFF86E086),
                   size: 22,
                 ),
               ),

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../core/llm_defaults.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
 import '../data/api_client.dart';
@@ -302,9 +303,13 @@ class _BrowseScreenState extends State<BrowseScreen> {
     final messenger = ScaffoldMessenger.of(context);
     final state = LibraryState.of(context, listen: false);
 
-    final endpoint = (await state.repository.getSetting('llm_endpoint') ?? '').trim();
-    final apiKey = (await state.repository.getSetting('llm_key') ?? '').trim();
-    final model = (await state.repository.getSetting('llm_model') ?? '').trim();
+    // kv 里填过的优先；没填就回落到编译内置值（lib/core/llm_defaults.dart）
+    final storedEndpoint = (await state.repository.getSetting('llm_endpoint') ?? '').trim();
+    final storedKey = (await state.repository.getSetting('llm_key') ?? '').trim();
+    final storedModel = (await state.repository.getSetting('llm_model') ?? '').trim();
+    final endpoint = storedEndpoint.isNotEmpty ? storedEndpoint : LlmDefaults.endpoint;
+    final apiKey = storedKey.isNotEmpty ? storedKey : LlmDefaults.apiKey;
+    final model = storedModel.isNotEmpty ? storedModel : LlmDefaults.model;
     final proto = LlmMapper.parseProtocol(await state.repository.getSetting('llm_protocol'));
     if (!mounted) return null;
     if (endpoint.isEmpty || model.isEmpty) {

@@ -5,7 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../core/episode.dart';
 import '../core/format.dart';
+import '../core/theme.dart';
 import '../data/repository.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
@@ -561,7 +563,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               SliderTheme(
                 data: SliderTheme.of(context).copyWith(
                   trackHeight: 2.5,
-                  activeTrackColor: const Color(0xFF6C5CE7),
+                  activeTrackColor: const Color(0xFF00CC36),
                   inactiveTrackColor: Colors.white24,
                   thumbColor: Colors.white,
                   overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
@@ -750,10 +752,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 dense: true,
                 title: Text('${r}×',
                     style: TextStyle(
-                      color: r == _rate ? const Color(0xFF6C5CE7) : Colors.white,
+                      color: r == _rate ? const Color(0xFF00CC36) : Colors.white,
                       fontWeight: r == _rate ? FontWeight.w600 : FontWeight.normal,
                     )),
-                trailing: r == _rate ? const Icon(Icons.check, size: 18, color: Color(0xFF6C5CE7)) : null,
+                trailing: r == _rate ? const Icon(Icons.check, size: 18, color: Color(0xFF00CC36)) : null,
                 onTap: () => Navigator.of(ctx).pop(r),
               ),
             const SizedBox(height: 8),
@@ -814,12 +816,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 leading: Icon(
                   rows[i].active ? Icons.radio_button_checked : Icons.radio_button_off,
                   size: 18,
-                  color: rows[i].active ? const Color(0xFF6C5CE7) : Colors.white30,
+                  color: rows[i].active ? const Color(0xFF00CC36) : Colors.white30,
                 ),
                 title: Text(
                   rows[i].label,
                   style: TextStyle(
-                    color: rows[i].active ? const Color(0xFF6C5CE7) : Colors.white,
+                    color: rows[i].active ? const Color(0xFF00CC36) : Colors.white,
                     fontSize: 14,
                   ),
                 ),
@@ -854,6 +856,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  /// 选集 chip 的标签：能解析出集数就只显示集数（一屏放更多），
+  /// 解析不出来就截断标题。
+  static String _epLabel(MediaItem it, int i) {
+    final ep = parseEpisode(it.title)?.episode;
+    if (ep != null) return '$ep';
+    final t = it.title;
+    return t.length > 10 ? '${t.substring(0, 10)}…' : t.isEmpty ? '${i + 1}' : t;
+  }
+
   void _showPlaylist() {
     showModalBottomSheet<void>(
       context: context,
@@ -868,37 +879,36 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 child: Text('选集', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
               ),
               Expanded(
-                child: ListView.builder(
-                  itemCount: widget.items.length,
-                  itemBuilder: (_, i) {
-                    final it = widget.items[i];
-                    final active = i == _index;
-                    return ListTile(
-                      dense: true,
-                      leading: Icon(
-                        active ? Icons.play_arrow_rounded : Icons.movie_outlined,
-                        color: active ? const Color(0xFF6C5CE7) : Colors.white30,
-                      ),
-                      title: Text(
-                        it.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: active ? const Color(0xFF6C5CE7) : Colors.white,
-                          fontWeight: active ? FontWeight.w600 : FontWeight.normal,
-                          fontSize: 14,
+                // 爱奇艺式选集：chip 墙而不是长列表，一屏能扫到十几集
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (var i = 0; i < widget.items.length; i++)
+                        ChoiceChip(
+                          selected: i == _index,
+                          showCheckmark: false,
+                          label: Text(
+                            _epLabel(widget.items[i], i),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: i == _index ? Colors.black : Colors.white70,
+                            ),
+                          ),
+                          selectedColor: const Color(0xFF00CC36),
+                          backgroundColor: kElevatedSurfaceColor,
+                          side: BorderSide.none,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          onSelected: (_) {
+                            Navigator.of(ctx).pop();
+                            _jumpTo(i);
+                          },
                         ),
-                      ),
-                      trailing: it.hasProgress
-                          ? Text(formatProgress(it.progressMs, it.durationMs),
-                              style: const TextStyle(color: Colors.white30, fontSize: 11))
-                          : null,
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        _jumpTo(i);
-                      },
-                    );
-                  },
+                    ],
+                  ),
                 ),
               ),
             ],

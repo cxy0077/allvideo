@@ -17,7 +17,6 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _search = TextEditingController();
-  bool _searching = false;
 
   @override
   void dispose() {
@@ -43,38 +42,40 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: _searching
-            ? TextField(
-                controller: _search,
-                autofocus: true,
-                onChanged: (v) => LibraryState.of(context, listen: false).setQuery(v),
-                style: const TextStyle(fontSize: 15, color: Colors.white),
-                decoration: const InputDecoration(
-                  hintText: '搜索标题或分组…',
-                  hintStyle: TextStyle(color: Colors.white30),
-                  filled: false,
-                  contentPadding: EdgeInsets.zero,
-                  border: InputBorder.none,
-                ),
-              )
-            : const Text('媒体库'),
-        actions: [
-          if (_searching)
-            IconButton(
-              tooltip: '关闭搜索',
-              icon: const Icon(Icons.close),
-              onPressed: () {
-                _search.clear();
-                LibraryState.of(context, listen: false).setQuery('');
-                setState(() => _searching = false);
-              },
-            )
-          else
-            IconButton(
-              tooltip: '搜索',
-              icon: const Icon(Icons.search),
-              onPressed: () => setState(() => _searching = true),
+        // 爱奇艺式顶栏：常驻搜索框，而不是藏在图标后面
+        title: TextField(
+          controller: _search,
+          textInputAction: TextInputAction.search,
+          onChanged: (v) {
+            setState(() {});
+            LibraryState.of(context, listen: false).setQuery(v);
+          },
+          style: const TextStyle(fontSize: 14, color: Colors.white),
+          decoration: InputDecoration(
+            isDense: true,
+            filled: true,
+            fillColor: kElevatedSurfaceColor,
+            hintText: '搜索片名 / 分组',
+            hintStyle: const TextStyle(color: Colors.white30, fontSize: 13),
+            prefixIcon: const Icon(Icons.search, size: 18, color: Colors.white38),
+            suffixIcon: _search.text.isEmpty
+                ? null
+                : IconButton(
+                    icon: const Icon(Icons.close, size: 16, color: Colors.white54),
+                    onPressed: () {
+                      _search.clear();
+                      setState(() {});
+                      LibraryState.of(context, listen: false).setQuery('');
+                    },
+                  ),
+            contentPadding: const EdgeInsets.symmetric(vertical: 9, horizontal: 14),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(20),
+              borderSide: BorderSide.none,
             ),
+          ),
+        ),
+        actions: [
           IconButton(
             tooltip: '添加本地视频文件',
             icon: const Icon(Icons.add_circle_outline),
@@ -106,7 +107,7 @@ class _LibraryContent extends StatefulWidget {
 
 class _LibraryContentState extends State<_LibraryContent> {
   bool _gridView = true;
-  bool _grouped = false;
+  bool _grouped = true;
 
   @override
   Widget build(BuildContext context) {
@@ -139,29 +140,31 @@ class _LibraryContentState extends State<_LibraryContent> {
         SliverToBoxAdapter(child: _FilterBar(state: state)),
 
         if (showContinue) ...[
-          const SliverToBoxAdapter(
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(16, 10, 16, 8),
-              child: Text('继续观看',
-                  style: TextStyle(
-                      color: Colors.white70, fontSize: 14, fontWeight: FontWeight.w600)),
+          // 爱奇艺式头图 banner：继续观看的第一条做大图
+          SliverToBoxAdapter(
+            child: _HeroBanner(
+              item: continueList.first,
+              onTap: () => openPlayer(context, continueList, 0),
             ),
           ),
-          SliverToBoxAdapter(
-            child: SizedBox(
-              height: 158,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                itemCount: continueList.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 10),
-                itemBuilder: (_, i) => ContinueCard(
-                  item: continueList[i],
-                  onTap: () => openPlayer(context, continueList, i),
+          if (continueList.length > 1) ...[
+            const SliverToBoxAdapter(child: _RailHeader(title: '继续观看')),
+            SliverToBoxAdapter(
+              child: SizedBox(
+                height: 158,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  itemCount: continueList.length - 1,
+                  separatorBuilder: (_, __) => const SizedBox(width: 10),
+                  itemBuilder: (_, i) => ContinueCard(
+                    item: continueList[i + 1],
+                    onTap: () => openPlayer(context, continueList, i + 1),
+                  ),
                 ),
               ),
             ),
-          ),
+          ],
         ],
 
         SliverToBoxAdapter(
@@ -178,7 +181,7 @@ class _LibraryContentState extends State<_LibraryContent> {
                   iconSize: 18,
                   icon: Icon(
                     _grouped ? Icons.view_list_outlined : Icons.video_library_outlined,
-                    color: _grouped ? const Color(0xFF9C8FFF) : Colors.white38,
+                    color: _grouped ? const Color(0xFF86E086) : Colors.white38,
                   ),
                   onPressed: () => setState(() => _grouped = !_grouped),
                 ),
@@ -204,8 +207,8 @@ class _LibraryContentState extends State<_LibraryContent> {
             ),
           )
         else if (_grouped)
-          // 按剧分组：整组丢进播放器就是正确的连播顺序（组内已按季→集排序）
-          ..._seriesSlivers(state)
+          // 爱奇艺式横向 rail：一部剧一条，点「更多」进该组的完整列表
+          ..._railSlivers(state)
         else if (_gridView)
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
@@ -245,7 +248,7 @@ class _LibraryContentState extends State<_LibraryContent> {
     );
   }
 
-  List<Widget> _seriesSlivers(LibraryState state) {
+  List<Widget> _railSlivers(LibraryState state) {
     final groups = state.seriesGroups;
     // 最近看过的剧排前面，没看过的按剧名垫后
     final keys = groups.keys.toList()
@@ -260,23 +263,54 @@ class _LibraryContentState extends State<_LibraryContent> {
 
     return [
       for (final k in keys) ...[
-        SliverToBoxAdapter(child: _SeriesHeader(name: k, items: groups[k]!)),
-        SliverList(
-          delegate: SliverChildBuilderDelegate(
-            childCount: groups[k]!.length,
-            (context, i) {
-              final items = groups[k]!;
-              return MediaRow(
-                item: items[i],
-                onTap: () => openPlayer(context, items, i),
-                onLongPress: () => showItemActions(context, items[i]),
-              );
-            },
+        SliverToBoxAdapter(
+          child: _RailHeader(
+            title: k,
+            subtitle: _groupSubtitle(groups[k]!),
+            onMore: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => GroupItemsScreen(title: k, items: groups[k]!),
+              ),
+            ),
+          ),
+        ),
+        SliverToBoxAdapter(
+          child: SizedBox(
+            height: 216,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: groups[k]!.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              itemBuilder: (context, i) {
+                final items = groups[k]!;
+                return SizedBox(
+                  width: 118,
+                  child: MediaCard(
+                    item: items[i],
+                    onTap: () => openPlayer(context, items, i),
+                    onLongPress: () => showItemActions(context, items[i]),
+                  ),
+                );
+              },
+            ),
           ),
         ),
       ],
       const SliverToBoxAdapter(child: SizedBox(height: 24)),
     ];
+  }
+
+  String _groupSubtitle(List<MediaItem> items) {
+    final eps = items.map((e) => parseEpisode(e.title)?.episode).whereType<int>().toList();
+    var s = eps.length == items.length && eps.isNotEmpty ? '${eps.length} 集' : '${items.length} 条';
+    final watched = items.where((e) => e.hasProgress && !e.isFinished).toList();
+    if (watched.isNotEmpty) {
+      watched.sort((a, b) => (a.lastPlayedAt ?? 0).compareTo(b.lastPlayedAt ?? 0));
+      final ep = parseEpisode(watched.last.title)?.episode;
+      if (ep != null) s += ' · 看到第 $ep 集';
+    }
+    return s;
   }
 
   Future<void> _pickLocalFiles() async {
@@ -294,46 +328,178 @@ class _LibraryContentState extends State<_LibraryContent> {
   }
 }
 
-class _SeriesHeader extends StatelessWidget {
-  const _SeriesHeader({required this.name, required this.items});
+/// rail 头：左竖条 + 标题 + 副标题 + 更多。爱奇艺首页内容区的标准样式。
+class _RailHeader extends StatelessWidget {
+  const _RailHeader({required this.title, this.subtitle, this.onMore});
 
-  final String name;
-  final List<MediaItem> items;
+  final String title;
+  final String? subtitle;
+  final VoidCallback? onMore;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.fromLTRB(16, 18, 8, 8),
+      child: Row(
         children: [
-          Text(
-            name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700),
+          Container(
+            width: 3,
+            height: 14,
+            decoration:
+                BoxDecoration(color: const Color(0xFF00CC36), borderRadius: BorderRadius.circular(2)),
           ),
-          const SizedBox(height: 2),
-          Text(_subtitle(), style: const TextStyle(color: Colors.white38, fontSize: 11.5)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700),
+            ),
+          ),
+          if (subtitle != null)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: Text(subtitle!, style: const TextStyle(color: Colors.white38, fontSize: 11.5)),
+            ),
+          if (onMore != null)
+            InkWell(
+              onTap: onMore,
+              borderRadius: BorderRadius.circular(12),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text('更多', style: TextStyle(color: Colors.white38, fontSize: 12)),
+                    Icon(Icons.chevron_right, size: 16, color: Colors.white38),
+                  ],
+                ),
+              ),
+            ),
         ],
       ),
     );
   }
+}
 
-  String _subtitle() {
-    final eps = items.map((e) => parseEpisode(e.title)?.episode).whereType<int>().toList();
-    var s = eps.length == items.length && eps.isNotEmpty ? '共 ${eps.length} 集' : '共 ${items.length} 条';
+/// 头图 banner：继续观看的第一条做 16:8 大图 + 底部渐变 + 进度 + 播放钮。
+class _HeroBanner extends StatelessWidget {
+  const _HeroBanner({required this.item, required this.onTap});
 
-    final watched = items.where((e) => e.hasProgress && !e.isFinished).toList();
-    if (watched.isNotEmpty) {
-      watched.sort((a, b) => (a.lastPlayedAt ?? 0).compareTo(b.lastPlayedAt ?? 0));
-      final last = watched.last;
-      final ep = parseEpisode(last.title)?.episode;
-      s += ep != null ? ' · 看到第 $ep 集' : ' · 在看《${last.title}》';
-    } else if (items.every((e) => e.isFinished && e.hasProgress)) {
-      s += ' · 已看完';
-    }
-    return s;
+  final MediaItem item;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final poster = item.posterUrl;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: GestureDetector(
+        onTap: onTap,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: AspectRatio(
+            aspectRatio: 16 / 8,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (poster != null && poster.isNotEmpty)
+                  Image.network(
+                    poster,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => const ColoredBox(color: Color(0xFF1B1B22)),
+                  )
+                else
+                  const ColoredBox(color: Color(0xFF1B1B22)),
+                const DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.transparent, Colors.black87],
+                    ),
+                  ),
+                ),
+                Align(
+                  alignment: Alignment.bottomLeft,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 0, 70, 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          item.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          item.hasProgress
+                              ? '看到 ${(item.progressRatio * 100).round()}% · 点击继续'
+                              : '点击开始播放',
+                          style: const TextStyle(color: Colors.white70, fontSize: 12),
+                        ),
+                        if (item.hasProgress) ...[
+                          const SizedBox(height: 6),
+                          ProgressBar(ratio: item.progressRatio),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                const Align(
+                  alignment: Alignment.centerRight,
+                  child: Padding(
+                    padding: EdgeInsets.only(right: 18),
+                    child: CircleAvatar(
+                      radius: 23,
+                      backgroundColor: Color(0xCC00CC36),
+                      child: Icon(Icons.play_arrow_rounded, color: Colors.white, size: 30),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// rail 的「更多」进这里：一个组的完整网格。
+class GroupItemsScreen extends StatelessWidget {
+  const GroupItemsScreen({super.key, required this.title, required this.items});
+
+  final String title;
+  final List<MediaItem> items;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(title)),
+      body: GridView.builder(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+          maxCrossAxisExtent: 150,
+          mainAxisSpacing: 14,
+          crossAxisSpacing: 10,
+          childAspectRatio: 0.54,
+        ),
+        itemCount: items.length,
+        itemBuilder: (_, i) => MediaCard(
+          item: items[i],
+          onTap: () => openPlayer(context, items, i),
+          onLongPress: () => showItemActions(context, items[i]),
+          onToggleFavorite: () =>
+              LibraryState.of(context, listen: false).toggleFavorite(items[i]),
+        ),
+      ),
+    );
   }
 }
 
@@ -367,7 +533,7 @@ class _FilterBar extends StatelessWidget {
                   fontSize: 12.5,
                   color: state.filter == entry.key ? Colors.white : Colors.white54,
                 ),
-                selectedColor: const Color(0xFF6C5CE7),
+                selectedColor: const Color(0xFF00CC36),
                 backgroundColor: kElevatedSurfaceColor,
                 side: BorderSide.none,
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),

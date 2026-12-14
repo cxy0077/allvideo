@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 /// 3.27 前后把类型从 `CardTheme` 换成了 `CardThemeData`（`DialogTheme` 同理），
 /// 写了容易在升级 SDK 时编译不过。卡片和弹窗的圆角在调用处各自指定。
 ThemeData buildTheme() {
-  const seed = Color(0xFF6C5CE7);
+  const seed = Color(0xFF00CC36);
   final scheme = ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark);
 
   return ThemeData(
@@ -53,7 +53,7 @@ ThemeData buildTheme() {
 }
 
 /// 全局统一的卡片圆角，替代 ThemeData.cardTheme。
-const BorderRadius kCardRadius = BorderRadius.all(Radius.circular(14));
+const BorderRadius kCardRadius = BorderRadius.all(Radius.circular(8));
 
 /// 全局统一的弹窗圆角，替代 ThemeData.dialogTheme。
 const BorderRadius kDialogRadius = BorderRadius.all(Radius.circular(18));

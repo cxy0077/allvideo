@@ -81,6 +81,13 @@ class MediaCard extends StatelessWidget {
                   bottom: 0,
                   child: ProgressBar(ratio: item.progressRatio),
                 ),
+              if (item.hasProgress)
+                Positioned(
+                  left: 4,
+                  top: 4,
+                  // 爱奇艺式角标：看到百分之几 / 已看完，一眼知道追到哪
+                  child: Chip2(label: item.isFinished ? '已看完' : '${(item.progressRatio * 100).round()}%'),
+                ),
               if (onToggleFavorite != null)
                 Positioned(
                   top: 2,
@@ -267,7 +274,7 @@ class ProgressBar extends StatelessWidget {
         alignment: Alignment.centerLeft,
         child: FractionallySizedBox(
           widthFactor: ratio.clamp(0.0, 1.0),
-          child: const ColoredBox(color: Color(0xFF6C5CE7)),
+          child: const ColoredBox(color: Color(0xFF00CC36)),
         ),
       ),
     );
@@ -337,7 +344,7 @@ class MediaRow extends StatelessWidget {
                       value: item.progressRatio,
                       minHeight: 2,
                       backgroundColor: Colors.white12,
-                      valueColor: const AlwaysStoppedAnimation(Color(0xFF6C5CE7)),
+                      valueColor: const AlwaysStoppedAnimation(Color(0xFF00CC36)),
                     ),
                   ),
                 ),

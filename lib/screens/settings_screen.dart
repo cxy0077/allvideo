@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../core/llm_defaults.dart';
 import '../core/theme.dart';
 import '../data/llm_mapper.dart';
 import '../screens/api_log_screen.dart';
@@ -11,7 +12,7 @@ class SettingsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('设置')),
+      appBar: AppBar(title: const Text('我的')),
       body: _SettingsBody(state: LibraryState.of(context)),
     );
   }
@@ -148,12 +149,11 @@ class _SettingsBody extends StatelessWidget {
     final storedKey = (await state.repository.getSetting('llm_key') ?? '').trim();
     final storedModel = (await state.repository.getSetting('llm_model') ?? '').trim();
 
-    // 对话框里显示「当前生效值」。endpoint 和 key 没有编译内置值 ——
-    // 凭证和内网域名不进源码、不进安装包（见 commit 记录里的泄露事故）。
-    final endpoint = TextEditingController(text: storedEndpoint);
-    final key = TextEditingController(text: storedKey);
-    // 模型名既不是凭证也不是内网信息，给个默认省得手敲
-    final model = TextEditingController(text: storedModel.isEmpty ? 'qwen3.8-max' : storedModel);
+    // 对话框显示「当前生效值」：kv 填过用 kv，没填回落到编译内置值
+    final endpoint = TextEditingController(
+        text: storedEndpoint.isNotEmpty ? storedEndpoint : LlmDefaults.endpoint);
+    final key = TextEditingController(text: storedKey.isNotEmpty ? storedKey : LlmDefaults.apiKey);
+    final model = TextEditingController(text: storedModel.isNotEmpty ? storedModel : LlmDefaults.model);
     var proto = LlmMapper.parseProtocol(await state.repository.getSetting('llm_protocol'));
 
     if (!context.mounted) return;
@@ -272,7 +272,7 @@ class _SectionLabel extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(4, 0, 0, 8),
         child: Text(text.toUpperCase(),
             style: const TextStyle(
-              color: Color(0xFF9C8FFF),
+              color: Color(0xFF86E086),
               fontSize: 11.5,
               fontWeight: FontWeight.w700,
               letterSpacing: 1.2,

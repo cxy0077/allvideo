@@ -74,7 +74,7 @@ class ApiLogScreen extends StatelessWidget {
                 ),
                 trailing: e.ok
                     ? Text('${e.itemsFound}',
-                        style: const TextStyle(color: Color(0xFF9C8FFF), fontSize: 15, fontWeight: FontWeight.w700))
+                        style: const TextStyle(color: Color(0xFF86E086), fontSize: 15, fontWeight: FontWeight.w700))
                     : null,
               );
             },
@@ -160,7 +160,7 @@ class _ApiLogDetail extends StatelessWidget {
   Widget _label(String s) => Padding(
         padding: const EdgeInsets.only(bottom: 4),
         child: Text(s.toUpperCase(),
-            style: const TextStyle(color: Color(0xFF9C8FFF), fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.1)),
+            style: const TextStyle(color: Color(0xFF86E086), fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.1)),
       );
 
   /// 能解成 JSON 就缩进美化，解不成（截断了 / 不是 JSON）就原样给。
