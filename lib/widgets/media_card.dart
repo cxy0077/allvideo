@@ -53,12 +53,17 @@ class MediaCard extends StatelessWidget {
     required this.onTap,
     this.onLongPress,
     this.onToggleFavorite,
+    this.showGroupTitle = true,
   });
 
   final MediaItem item;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final VoidCallback? onToggleFavorite;
+
+  /// 横向 rail 里关掉分组副标题：rail 头已经写了组名，卡片里再写一行
+  /// 会把固定高度的 rail 撑溢出。
+  final bool showGroupTitle;
 
   @override
   Widget build(BuildContext context) {
@@ -118,7 +123,7 @@ class MediaCard extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 13, height: 1.25, color: Colors.white),
           ),
-          if (item.groupTitle != null)
+          if (showGroupTitle && item.groupTitle != null)
             Text(
               item.groupTitle!,
               maxLines: 1,

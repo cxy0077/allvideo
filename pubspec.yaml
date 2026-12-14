@@ -29,6 +29,9 @@ dependencies:
   # 选本地文件 / 文件夹
   file_picker: ^8.0.0
 
+  # 内置浏览器（仅作为外壳加载用户自己的网址，不注入、不改写）
+  webview_flutter: ^4.10.0
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

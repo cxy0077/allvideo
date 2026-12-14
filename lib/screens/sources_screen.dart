@@ -411,7 +411,7 @@ class SourceItemsScreen extends StatelessWidget {
                 maxCrossAxisExtent: 150,
                 mainAxisSpacing: 14,
                 crossAxisSpacing: 10,
-                childAspectRatio: 0.54,
+                childAspectRatio: 0.46,
               ),
               itemCount: items.length,
               itemBuilder: (_, i) => MediaCard(

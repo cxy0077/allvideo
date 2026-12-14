@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../core/episode.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
+import '../data/downloader.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
 import '../widgets/media_card.dart';
@@ -17,9 +20,11 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _search = TextEditingController();
+  Timer? _debounce;
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _search.dispose();
     super.dispose();
   }
@@ -48,7 +53,11 @@ class _HomeScreenState extends State<HomeScreen> {
           textInputAction: TextInputAction.search,
           onChanged: (v) {
             setState(() {});
-            LibraryState.of(context, listen: false).setQuery(v);
+            // 200ms 去抖：每个键都重排整库，在大库上会肉眼可见地卡
+            _debounce?.cancel();
+            _debounce = Timer(const Duration(milliseconds: 200), () {
+              if (mounted) LibraryState.of(context, listen: false).setQuery(v);
+            });
           },
           style: const TextStyle(fontSize: 14, color: Colors.white),
           decoration: InputDecoration(
@@ -84,9 +93,67 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       // _LibraryBody 是唯一订阅 LibraryState 的节点，AppBar 不跟着重建。
-      body: const _LibraryBody(),
+      body: Column(
+        children: [
+          // 离线缓存进度条：有活动任务时才占位
+          ListenableBuilder(
+            listenable: DownloadManager.instance,
+            builder: (context, _) {
+              final active = DownloadManager.instance.active;
+              if (active.isEmpty) return const SizedBox.shrink();
+              final t = active.first;
+              return Container(
+                width: double.infinity,
+                color: kElevatedSurfaceColor,
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        value: t.total > 0 ? t.ratio : null,
+                        color: const Color(0xFF00CC36),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(t.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white, fontSize: 12)),
+                          Text(
+                            t.total > 0
+                                ? '缓存中 ${_mb(t.received)} / ${_mb(t.total)}'
+                                : '缓存中 ${_mb(t.received)}',
+                            style: const TextStyle(color: Colors.white38, fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '取消',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 16,
+                      icon: const Icon(Icons.close, color: Colors.white54),
+                      onPressed: () => DownloadManager.instance.cancel(t.url),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+          const Expanded(child: _LibraryBody()),
+        ],
+      ),
     );
   }
+
+  static String _mb(int bytes) => '${(bytes / 1048576).toStringAsFixed(1)} MB';
 }
 
 class _LibraryBody extends StatelessWidget {
@@ -151,7 +218,7 @@ class _LibraryContentState extends State<_LibraryContent> {
             const SliverToBoxAdapter(child: _RailHeader(title: '继续观看')),
             SliverToBoxAdapter(
               child: SizedBox(
-                height: 158,
+                height: 168,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
                   padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -187,10 +254,14 @@ class _LibraryContentState extends State<_LibraryContent> {
                 ),
                 IconButton(
                   visualDensity: VisualDensity.compact,
-                  tooltip: _gridView ? '列表视图' : '网格视图',
+                  tooltip: _gridView ? '切到列表（退出分组视图）' : '切到网格（退出分组视图）',
                   iconSize: 18,
                   icon: Icon(_gridView ? Icons.view_list : Icons.grid_view, color: Colors.white38),
-                  onPressed: () => setState(() => _gridView = !_gridView),
+                  // 分组视图下这两个按钮不是死的：点它们就退出 rail 回到平铺
+                  onPressed: () => setState(() {
+                    _grouped = false;
+                    _gridView = !_gridView;
+                  }),
                 ),
               ],
             ),
@@ -217,16 +288,16 @@ class _LibraryContentState extends State<_LibraryContent> {
                 maxCrossAxisExtent: 150,
                 mainAxisSpacing: 14,
                 crossAxisSpacing: 10,
-                childAspectRatio: 0.54,
+                childAspectRatio: 0.46,
               ),
               delegate: SliverChildBuilderDelegate(
-                childCount: visible.length,
                 (context, i) => MediaCard(
                   item: visible[i],
                   onTap: () => openPlayer(context, visible, i),
                   onLongPress: () => showItemActions(context, visible[i]),
                   onToggleFavorite: () => state.toggleFavorite(visible[i]),
                 ),
+                childCount: visible.length,
               ),
             ),
           )
@@ -235,12 +306,12 @@ class _LibraryContentState extends State<_LibraryContent> {
             padding: const EdgeInsets.only(bottom: 24),
             sliver: SliverList(
               delegate: SliverChildBuilderDelegate(
-                childCount: visible.length,
                 (context, i) => MediaRow(
                   item: visible[i],
                   onTap: () => openPlayer(context, visible, i),
                   onLongPress: () => showItemActions(context, visible[i]),
                 ),
+                childCount: visible.length,
               ),
             ),
           ),
@@ -268,15 +339,15 @@ class _LibraryContentState extends State<_LibraryContent> {
             title: k,
             subtitle: _groupSubtitle(groups[k]!),
             onMore: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => GroupItemsScreen(title: k, items: groups[k]!),
-              ),
+              MaterialPageRoute<void>(builder: (_) => GroupItemsScreen(title: k)),
             ),
           ),
         ),
         SliverToBoxAdapter(
           child: SizedBox(
-            height: 216,
+            // 228 = 海报 177 + 间距 6 + 两行标题 32.5 + 系统字体放大余量。
+            // rail 卡片关掉 groupTitle（rail 头已显示组名），否则固定高度必溢出
+            height: 228,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -288,6 +359,7 @@ class _LibraryContentState extends State<_LibraryContent> {
                   width: 118,
                   child: MediaCard(
                     item: items[i],
+                    showGroupTitle: false,
                     onTap: () => openPlayer(context, items, i),
                     onLongPress: () => showItemActions(context, items[i]),
                   ),
@@ -472,33 +544,43 @@ class _HeroBanner extends StatelessWidget {
 }
 
 /// rail 的「更多」进这里：一个组的完整网格。
+///
+/// 只拿组名、每次 build 从 LibraryState 现场取条目 —— 传快照列表的话，
+/// 在这个页里收藏/删除/清进度都不会刷新，是个冻住的页面。
 class GroupItemsScreen extends StatelessWidget {
-  const GroupItemsScreen({super.key, required this.title, required this.items});
+  const GroupItemsScreen({super.key, required this.title});
 
   final String title;
-  final List<MediaItem> items;
 
   @override
   Widget build(BuildContext context) {
+    final state = LibraryState.of(context);
+    final items = state.seriesGroups[title] ?? const <MediaItem>[];
+
     return Scaffold(
       appBar: AppBar(title: Text(title)),
-      body: GridView.builder(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-          maxCrossAxisExtent: 150,
-          mainAxisSpacing: 14,
-          crossAxisSpacing: 10,
-          childAspectRatio: 0.54,
-        ),
-        itemCount: items.length,
-        itemBuilder: (_, i) => MediaCard(
-          item: items[i],
-          onTap: () => openPlayer(context, items, i),
-          onLongPress: () => showItemActions(context, items[i]),
-          onToggleFavorite: () =>
-              LibraryState.of(context, listen: false).toggleFavorite(items[i]),
-        ),
-      ),
+      body: items.isEmpty
+          ? const EmptyState(
+              icon: Icons.inbox_outlined,
+              title: '这个分组空了',
+              hint: '条目可能被删除或源被刷新掉了',
+            )
+          : GridView.builder(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 150,
+                mainAxisSpacing: 14,
+                crossAxisSpacing: 10,
+                childAspectRatio: 0.46,
+              ),
+              itemCount: items.length,
+              itemBuilder: (_, i) => MediaCard(
+                item: items[i],
+                onTap: () => openPlayer(context, items, i),
+                onLongPress: () => showItemActions(context, items[i]),
+                onToggleFavorite: () => state.toggleFavorite(items[i]),
+              ),
+            ),
     );
   }
 }

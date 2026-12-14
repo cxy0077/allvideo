@@ -857,10 +857,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   /// 选集 chip 的标签：能解析出集数就只显示集数（一屏放更多），
-  /// 解析不出来就截断标题。
+  /// 有季号就带上，否则多季会撞成一堆重复数字；解析不出来就截断标题。
   static String _epLabel(MediaItem it, int i) {
-    final ep = parseEpisode(it.title)?.episode;
-    if (ep != null) return '$ep';
+    final info = parseEpisode(it.title);
+    final ep = info?.episode;
+    if (ep != null) {
+      final s = info!.season;
+      return s != null ? 'S$s E$ep' : '$ep';
+    }
     final t = it.title;
     return t.length > 10 ? '${t.substring(0, 10)}…' : t.isEmpty ? '${i + 1}' : t;
   }

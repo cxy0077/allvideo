@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../data/downloader.dart';
 import '../models/models.dart';
 import '../screens/player_screen.dart';
 import '../state/library_state.dart';
@@ -22,6 +23,11 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
   final state = LibraryState.of(context, listen: false);
   final messenger = ScaffoldMessenger.of(context);
 
+  final dm = DownloadManager.instance;
+  final activeTask = dm.taskFor(item.mediaUrl);
+  final isNet = item.mediaUrl.startsWith('http://') || item.mediaUrl.startsWith('https://');
+  final isCache = await DownloadManager.isLocalCachePath(item.mediaUrl);
+
   final action = await showModalBottomSheet<_ItemAction>(
     context: context,
     builder: (ctx) => SafeArea(
@@ -42,6 +48,26 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
             title: Text(item.favorite ? '取消收藏' : '收藏'),
             onTap: () => Navigator.of(ctx).pop(_ItemAction.fav),
           ),
+          if (isNet && activeTask == null && !isCache)
+            ListTile(
+              leading: const Icon(Icons.download_for_offline_outlined),
+              title: const Text('下载到本地'),
+              subtitle: const Text('单条直链文件；HLS 流不支持',
+                  style: TextStyle(fontSize: 12, color: Colors.white38)),
+              onTap: () => Navigator.of(ctx).pop(_ItemAction.download),
+            ),
+          if (activeTask != null)
+            ListTile(
+              leading: const Icon(Icons.close),
+              title: const Text('取消下载'),
+              onTap: () => Navigator.of(ctx).pop(_ItemAction.cancelDownload),
+            ),
+          if (isCache)
+            ListTile(
+              leading: const Icon(Icons.delete_outline, color: Color(0xFFFF6B6B)),
+              title: const Text('删除本地缓存', style: TextStyle(color: Color(0xFFFF6B6B))),
+              onTap: () => Navigator.of(ctx).pop(_ItemAction.deleteCache),
+            ),
           if (item.hasProgress)
             ListTile(
               leading: const Icon(Icons.replay),
@@ -70,6 +96,20 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
   // break / return 结尾，这里每个分支都是 await，写 break 反而啰嗦。
   if (action == _ItemAction.fav) {
     await state.toggleFavorite(item);
+  } else if (action == _ItemAction.download) {
+    final err = await dm.start(
+      item,
+      state.repository,
+      // 下完注册进库之后刷新列表，否则新条目要等别的操作才出现
+      onRegistered: state.reloadItems,
+    );
+    messenger.showSnackBar(SnackBar(content: Text(err ?? '开始缓存：${item.title}')));
+  } else if (action == _ItemAction.cancelDownload) {
+    await dm.cancel(item.mediaUrl);
+  } else if (action == _ItemAction.deleteCache) {
+    await dm.deleteCache(item, state.repository);
+    await state.reloadItems();
+    messenger.showSnackBar(const SnackBar(content: Text('本地缓存已删除')));
   } else if (action == _ItemAction.clear) {
     await state.clearProgress(item);
     messenger.showSnackBar(const SnackBar(content: Text('已清除进度，下次从头播放')));
@@ -77,8 +117,14 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
     await Clipboard.setData(ClipboardData(text: item.mediaUrl));
     messenger.showSnackBar(const SnackBar(content: Text('地址已复制')));
   } else if (action == _ItemAction.remove) {
-    await state.removeItem(item);
+    // 缓存条目连文件一起删，别留孤儿文件占空间
+    if (isCache) {
+      await dm.deleteCache(item, state.repository);
+      await state.reloadItems();
+    } else {
+      await state.removeItem(item);
+    }
   }
 }
 
-enum _ItemAction { fav, clear, copy, remove }
+enum _ItemAction { fav, clear, copy, remove, download, cancelDownload, deleteCache }

@@ -1,0 +1,253 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import '../models/models.dart';
+import 'repository.dart';
+
+enum DownloadStatus { queued, downloading, done, canceled, error }
+
+class DownloadTask {
+  DownloadTask({
+    required this.id,
+    required this.title,
+    required this.url,
+    required this.destPath,
+  });
+
+  final String id;
+  final String title;
+  final String url;
+  final String destPath;
+
+  DownloadStatus status = DownloadStatus.queued;
+  int received = 0;
+
+  /// -1 表示服务器没给 Content-Length
+  int total = -1;
+  String? error;
+
+  /// 注册进媒体库之后回调，让 UI 刷新（DownloadManager 自己不知道 LibraryState）
+  Future<void> Function()? onRegistered;
+
+  double get ratio => total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
+
+  StreamSubscription<List<int>>? _sub;
+  IOSink? _sink;
+}
+
+/// 单条离线缓存管理器。
+///
+/// 刻意做得很窄：一次一条、显式触发、只收直链文件。不做整站遍历、不做批量、
+/// 不做 HLS 逐段下载 —— 那几样不在这个 App 的职责里。
+/// 任务表纯内存；下载完成的文件会注册进媒体库（分组「离线缓存」），所以重启后
+/// 仍然能离线播，只是进度中的任务不恢复。
+class DownloadManager extends ChangeNotifier {
+  DownloadManager._();
+  static final DownloadManager instance = DownloadManager._();
+
+  final List<DownloadTask> tasks = [];
+  Directory? _dir;
+
+  List<DownloadTask> get active => tasks
+      .where((t) => t.status == DownloadStatus.queued || t.status == DownloadStatus.downloading)
+      .toList();
+
+  DownloadTask? taskFor(String url) {
+    for (final t in tasks) {
+      if (t.url == url &&
+          (t.status == DownloadStatus.queued || t.status == DownloadStatus.downloading)) {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  Future<Directory> _ensureDir() async {
+    if (_dir != null) return _dir!;
+    final d = Directory(p.join((await getApplicationSupportDirectory()).path, 'downloads'));
+    await d.create(recursive: true);
+    return _dir = d;
+  }
+
+  /// 这个路径是不是本 App 的离线缓存目录里的文件。
+  static Future<bool> isLocalCachePath(String path) async {
+    if (path.startsWith('http://') || path.startsWith('https://')) return false;
+    try {
+      final dir = (await getApplicationSupportDirectory()).path;
+      return path.startsWith(p.join(dir, 'downloads'));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 开始下载。返回 null 表示已入队；返回字符串表示拒绝原因（直接给用户看）。
+  Future<String?> start(
+    MediaItem item,
+    Repository repo, {
+    Future<void> Function()? onRegistered,
+  }) async {
+    final url = item.mediaUrl;
+    if (taskFor(url) != null) return '已经在下载队列里了';
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      return '只能缓存网络直链，本地文件本来就在本机';
+    }
+    // HLS 是播放清单不是文件，直接存下来离线也播不了，得逐段下载 —— v1 不做
+    if (url.toLowerCase().split('?').first.endsWith('.m3u8')) {
+      return 'HLS 流（.m3u8）是播放清单不是文件，暂不支持离线缓存；直链 mp4/mkv 可以';
+    }
+
+    final dir = await _ensureDir();
+    final id = stableItemId('download', url);
+    var dest = p.join(dir.path, _fileName(item));
+    // 重启后 tasks 是空的：磁盘上的同名文件可能属于另一个 url，存在就加 id 后缀
+    if (File(dest).existsSync() && !tasks.any((x) => x.destPath == dest)) {
+      dest = p.join(
+        dir.path,
+        '${p.basenameWithoutExtension(dest)}_${id.substring(0, 6)}${p.extension(dest)}',
+      );
+    }
+    final t = DownloadTask(id: id, title: item.title, url: url, destPath: dest)
+      ..onRegistered = onRegistered;
+    tasks.insert(0, t);
+    notifyListeners();
+    unawaited(_run(t, item, repo));
+    return null;
+  }
+
+  String _fileName(MediaItem item) {
+    final clean = item.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    var ext = p.extension(Uri.parse(item.mediaUrl).path);
+    if (ext.isEmpty || ext.length > 5) ext = '.mp4';
+    final base = clean.isEmpty ? 'video' : clean;
+    // 同名不同 url 时加 id 后缀，避免互相覆盖
+    final clash = tasks.any((t) => t.destPath.endsWith('$base$ext') && t.url != item.mediaUrl);
+    return clash ? '$base_${item.id.substring(0, 6)}$ext' : '$base$ext';
+  }
+
+  Future<void> _run(DownloadTask t, MediaItem item, Repository repo) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    try {
+      t.status = DownloadStatus.downloading;
+      notifyListeners();
+
+      final req = await client.getUrl(Uri.parse(t.url));
+      req.headers.set(HttpHeaders.userAgentHeader,
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36');
+      item.httpHeaders.forEach((k, v) => req.headers.set(k, v));
+      req.followRedirects = true;
+      req.maxRedirects = 5;
+
+      final res = await req.close();
+      if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
+      // 用户在「连接窗口」里点了取消：到此为止，连文件都不建
+      if (t.status == DownloadStatus.canceled) return;
+      t.total = res.contentLength;
+
+      final sink = File(t.destPath).openWrite();
+      t._sink = sink;
+
+      final completer = Completer<void>();
+      var lastNotify = DateTime.now();
+      t._sub = res.listen(
+        (chunk) {
+          // 流式途中被取消：停掉订阅，剩下的 chunk 不再写盘
+          if (t.status == DownloadStatus.canceled) {
+            t._sub?.cancel();
+            return;
+          }
+          sink.add(chunk);
+          t.received += chunk.length;
+          if (DateTime.now().difference(lastNotify) > const Duration(milliseconds: 250)) {
+            lastNotify = DateTime.now();
+            notifyListeners();
+          }
+        },
+        onError: (Object e) {
+          if (!completer.isCompleted) completer.completeError(e);
+        },
+        onDone: () {
+          if (!completer.isCompleted) completer.complete();
+        },
+        cancelOnError: true,
+      );
+      await completer.future;
+
+      // 流结束了但任务已被取消：关 sink、删半成品，绝不注册进库
+      if (t.status != DownloadStatus.downloading) {
+        await sink.close();
+        t._sink = null;
+        try {
+          await File(t.destPath).delete();
+        } catch (_) {}
+        return;
+      }
+
+      await sink.flush();
+      await sink.close();
+      t._sink = null;
+
+      t.status = DownloadStatus.done;
+      notifyListeners();
+
+      // 注册进媒体库，重启后依然能离线播
+      await repo.upsertItems([
+        MediaItem(
+          id: t.id,
+          title: item.title,
+          mediaUrl: t.destPath,
+          sourceId: null,
+          posterUrl: item.posterUrl,
+          groupTitle: '离线缓存',
+          addedAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      ]);
+      await t.onRegistered?.call();
+    } catch (e) {
+      await t._sink?.close().catchError((_) {});
+      t._sink = null;
+      try {
+        await File(t.destPath).delete();
+      } catch (_) {
+        // 半成品文件删不掉就算了，下次同名会覆盖
+      }
+      if (t.status != DownloadStatus.canceled) {
+        t.status = DownloadStatus.error;
+        t.error = '$e';
+      }
+      notifyListeners();
+    } finally {
+      client.close(force: true);
+      t._sub = null;
+    }
+  }
+
+  Future<void> cancel(String url) async {
+    final t = taskFor(url);
+    if (t == null) return;
+    t.status = DownloadStatus.canceled;
+    await t._sub?.cancel();
+    await t._sink?.close().catchError((_) {});
+    t._sub = null;
+    t._sink = null;
+    try {
+      await File(t.destPath).delete();
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  /// 删除已缓存的文件，并把库里那条也移除。
+  /// 如果这条还在下载中，先真正取消掉，否则会留下一个「僵尸任务」继续写盘。
+  Future<void> deleteCache(MediaItem item, Repository repo) async {
+    if (taskFor(item.mediaUrl) != null) await cancel(item.mediaUrl);
+    try {
+      await File(item.mediaUrl).delete();
+    } catch (_) {}
+    tasks.removeWhere((t) => t.destPath == item.mediaUrl || t.url == item.mediaUrl);
+    await repo.deleteItem(item.id);
+    notifyListeners();
+  }
+}

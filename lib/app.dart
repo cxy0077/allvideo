@@ -5,6 +5,7 @@ import 'screens/browse_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/sources_screen.dart';
+import 'screens/web_screen.dart';
 
 class AllVideoApp extends StatelessWidget {
   const AllVideoApp({super.key});
@@ -39,6 +40,7 @@ class _ShellScreenState extends State<ShellScreen> {
         children: const [
           HomeScreen(),
           BrowseScreen(),
+          WebScreen(),
           SourcesScreen(),
           SettingsScreen(),
         ],
@@ -56,6 +58,11 @@ class _ShellScreenState extends State<ShellScreen> {
             icon: Icon(Icons.travel_explore_outlined),
             selectedIcon: Icon(Icons.travel_explore),
             label: '浏览',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.public_outlined),
+            selectedIcon: Icon(Icons.public),
+            label: '网页',
           ),
           NavigationDestination(
             icon: Icon(Icons.source_outlined),
