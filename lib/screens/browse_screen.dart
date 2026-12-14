@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
 import '../data/api_client.dart';
+import '../data/llm_mapper.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
@@ -291,6 +292,61 @@ class _BrowseScreenState extends State<BrowseScreen> {
     );
   }
 
+  /// 拿当前填的基础地址 + 搜索模板发一次样例请求，把响应喂给用户自备的大模型，
+  /// 让它给出字段路径建议并填进表单。只是建议 —— 保存前用户自己核对。
+  Future<void> _llmGuess(
+    TextEditingController base,
+    TextEditingController search,
+    TextEditingController titlePath,
+    TextEditingController playsPath,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final state = LibraryState.of(context, listen: false);
+
+    final endpoint = (await state.repository.getSetting('llm_endpoint') ?? '').trim();
+    final apiKey = (await state.repository.getSetting('llm_key') ?? '').trim();
+    final model = (await state.repository.getSetting('llm_model') ?? '').trim();
+    if (endpoint.isEmpty || model.isEmpty) {
+      messenger.showSnackBar(const SnackBar(content: Text('先去 设置 → 大模型映射 填接口地址和模型名')));
+      return;
+    }
+
+    final b = base.text.trim();
+    final tpl = search.text.trim();
+    if (b.isEmpty || !tpl.contains('{query}')) {
+      messenger.showSnackBar(const SnackBar(content: Text('先填好基础地址和搜索模板（要含 {query}）')));
+      return;
+    }
+
+    final sample = await ApiClient.fetchRaw(ApiSourceConfig(searchTemplate: tpl).buildSearchUrl(b, 'test'));
+    if (!mounted) return;
+    if (sample == null) {
+      messenger.showSnackBar(const SnackBar(content: Text('样例请求失败，检查基础地址和搜索模板')));
+      return;
+    }
+
+    messenger.showSnackBar(const SnackBar(content: Text('正在让大模型看样例响应…')));
+    final guess = await LlmMapper.suggest(
+      endpoint: endpoint,
+      apiKey: apiKey,
+      model: model,
+      sampleJson: sample.length > 6000 ? sample.substring(0, 6000) : sample,
+    );
+    if (!mounted) return;
+    messenger.hideCurrentSnackBar();
+
+    if (guess == null) {
+      messenger.showSnackBar(const SnackBar(content: Text('大模型没给出可用映射，还是得手动填')));
+      return;
+    }
+    if (guess['title'] != null) titlePath.text = guess['title']!;
+    if (guess['plays'] != null) playsPath.text = guess['plays']!;
+    messenger.showSnackBar(SnackBar(
+      content: Text('已填入 title=${guess['title'] ?? '－'} / plays=${guess['plays'] ?? '－'}，保存前自己核对'),
+      duration: const Duration(seconds: 5),
+    ));
+  }
+
   // ------------------------------------------------------------- 源管理
 
   Future<void> _manageSources() async {
@@ -414,10 +470,22 @@ class _BrowseScreenState extends State<BrowseScreen> {
                     ),
                   ),
                   const SizedBox(height: 14),
-                  const Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text('手动映射（自动识别不对时才填）',
-                        style: TextStyle(color: Colors.white38, fontSize: 12)),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text('手动映射（自动识别不对时才填）',
+                            style: TextStyle(color: Colors.white38, fontSize: 12)),
+                      ),
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        onPressed: () => _llmGuess(base, search, titlePath, playsPath),
+                        icon: const Icon(Icons.auto_awesome, size: 15),
+                        label: const Text('用大模型猜', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 6),
                   TextFormField(

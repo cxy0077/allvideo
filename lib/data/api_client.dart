@@ -77,6 +77,16 @@ class ApiClient {
     return t;
   }
 
+  /// 取一份原始响应，用于「智能映射」喂给大模型或人工查看。失败返回 null。
+  static Future<String?> fetchRaw(String url) async {
+    try {
+      final f = await _fetch(url);
+      return f.raw;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static String _messageFor(Object e) {
     if (e is FormatException) {
       return '接口返回的不是 JSON（可能是 HTML 页面或 XML）。这个引擎只认 JSON。';

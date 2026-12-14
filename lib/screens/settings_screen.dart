@@ -104,6 +104,15 @@ class _SettingsBody extends StatelessWidget {
                 MaterialPageRoute<void>(builder: (_) => const ApiLogScreen()),
               ),
             ),
+            const Divider(height: 1, color: Colors.white10),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              leading: const Icon(Icons.auto_awesome_outlined, color: Colors.white54),
+              title: const Text('大模型映射（可选）', style: _titleStyle),
+              subtitle: const Text('填你自己的接口 / 密钥 / 模型，源配置里就能一键猜字段路径',
+                  style: _subtitleStyle),
+              onTap: () => _llmConfig(context),
+            ),
           ],
         ),
 
@@ -128,6 +137,69 @@ class _SettingsBody extends StatelessWidget {
         ),
       ],
     );
+  }
+
+  /// 大模型映射的三个配置项，存本地 kv 表。密钥只落在这台设备的数据库里。
+  Future<void> _llmConfig(BuildContext context) async {
+    final state = LibraryState.of(context, listen: false);
+    final endpoint =
+        TextEditingController(text: await state.repository.getSetting('llm_endpoint') ?? '');
+    final key = TextEditingController(text: await state.repository.getSetting('llm_key') ?? '');
+    final model = TextEditingController(text: await state.repository.getSetting('llm_model') ?? '');
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: const Text('大模型映射'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextFormField(
+              controller: endpoint,
+              style: const TextStyle(color: Colors.white),
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                hintText: 'chat completions 接口地址',
+                helperText: '任何 OpenAI 兼容的 /v1/chat/completions 端点',
+                helperMaxLines: 2,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextFormField(
+              controller: key,
+              obscureText: true,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(hintText: 'API Key（只存本机）'),
+            ),
+            const SizedBox(height: 10),
+            TextFormField(
+              controller: model,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(hintText: '模型名'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
+        ],
+      ),
+    );
+
+    // 先取值再 dispose
+    final e = endpoint.text.trim();
+    final k = key.text.trim();
+    final m = model.text.trim();
+    endpoint.dispose();
+    key.dispose();
+    model.dispose();
+
+    if (ok != true) return;
+    await state.repository.setSetting('llm_endpoint', e);
+    await state.repository.setSetting('llm_key', k);
+    await state.repository.setSetting('llm_model', m);
   }
 
   Future<void> _confirmWipe(BuildContext context) async {
