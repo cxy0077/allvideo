@@ -1,5 +1,6 @@
 import 'package:allvideo/core/episode.dart';
 import 'package:allvideo/data/aggregator.dart';
+import 'package:allvideo/data/api_client.dart';
 import 'package:allvideo/models/api_source.dart';
 import 'package:allvideo/models/models.dart';
 import 'package:flutter_test/flutter_test.dart';
