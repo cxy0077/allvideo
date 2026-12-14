@@ -6,6 +6,7 @@ import '../core/theme.dart';
 import '../data/aggregator.dart';
 import '../data/api_client.dart';
 import '../data/llm_mapper.dart';
+import '../data/subscription.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
@@ -552,6 +553,13 @@ class _BrowseScreenState extends State<BrowseScreen> {
               title: const Text('添加 API 源'),
               onTap: () => Navigator.of(ctx).pop('add'),
             ),
+            ListTile(
+              leading: const Icon(Icons.playlist_add_outlined),
+              title: const Text('导入订阅（TVBox 格式）'),
+              subtitle: const Text('粘贴订阅地址或 JSON 配置，批量添加源',
+                  style: TextStyle(fontSize: 11, color: Colors.white38)),
+              onTap: () => Navigator.of(ctx).pop('sub'),
+            ),
             const Divider(height: 1),
             if (sources.isEmpty)
               const Padding(
@@ -590,12 +598,115 @@ class _BrowseScreenState extends State<BrowseScreen> {
     if (action == null || !mounted) return;
     if (action == 'add') {
       await _editSource(null);
+    } else if (action == 'sub') {
+      await _importSubscription();
     } else if (action.startsWith('edit:')) {
       final id = action.substring(5);
       await _editSource(_source(id));
     }
     await LibraryState.of(context, listen: false).reloadSources();
     if (mounted) setState(() {});
+  }
+
+  /// 订阅导入：粘贴 TVBox 风格的订阅地址（或整段 JSON）→ 解析出
+  /// type=1 的 JSON 站点 → 批量入库。只做格式互操作，App 不内置
+  /// 也不推荐任何订阅来源。
+  Future<void> _importSubscription() async {
+    final state = LibraryState.of(context, listen: false);
+    final messenger = ScaffoldMessenger.of(context);
+    final input = TextEditingController();
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: const Text('导入订阅'),
+        content: SizedBox(
+          width: 420,
+          child: TextField(
+            controller: input,
+            maxLines: 4,
+            style: const TextStyle(color: Colors.white, fontSize: 13),
+            decoration: const InputDecoration(
+              hintText: '粘贴订阅地址（http…）或整段 JSON 配置',
+              helperText: '只导入 type=1 的 JSON 接口站点，单次最多 40 个',
+              helperMaxLines: 2,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('下一步')),
+        ],
+      ),
+    );
+    final text = input.text.trim();
+    input.dispose();
+    if (ok != true || !mounted || text.isEmpty) return;
+
+    messenger.showSnackBar(const SnackBar(content: Text('正在拉取订阅…')));
+    var raw = text;
+    if (!text.startsWith('{') && !text.startsWith('[')) {
+      final fetched = await ApiClient.fetchRaw(text);
+      if (!mounted) return;
+      messenger.hideCurrentSnackBar();
+      if (fetched == null) {
+        messenger.showSnackBar(
+            const SnackBar(content: Text('订阅地址拉取失败：检查网络或地址')));
+        return;
+      }
+      raw = fetched;
+    } else {
+      messenger.hideCurrentSnackBar();
+    }
+
+    final parsed = Subscription.parse(raw);
+    if (parsed.sites.isEmpty) {
+      messenger.showSnackBar(const SnackBar(
+        content: Text('没解析出可用的源：需要 TVBox 格式里 type=1 的 JSON 站点'),
+        duration: Duration(seconds: 5),
+      ));
+      return;
+    }
+
+    // 同地址的源不重复导入
+    final existing = state.apiSources.map((s) => s.location).toSet();
+    final fresh = parsed.sites.where((s) => !existing.contains(s.baseUrl)).toList();
+    final dup = parsed.sites.length - fresh.length;
+    if (fresh.isEmpty) {
+      messenger.showSnackBar(SnackBar(content: Text('解析出的 $dup 个源都已经在库里了')));
+      return;
+    }
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: Text('导入 ${fresh.length} 个源？'),
+        content: Text(
+          '跳过 ${parsed.skipped} 条（非 JSON 接口 / 不可搜索 / 重复）'
+          '${dup > 0 ? '，另有 $dup 个已存在' : ''}。\n\n'
+          '前几个：${fresh.take(5).map((s) => s.name).join('、')}\n\n'
+          '导入后可在源管理里逐个删除。',
+          style: const TextStyle(color: Colors.white70, fontSize: 13),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('导入')),
+        ],
+      ),
+    );
+    if (confirm != true || !mounted) return;
+
+    final n = await state.addApiSources(fresh);
+    if (!mounted) return;
+    setState(() {
+      _hits = const [];
+      _failed = const [];
+    });
+    messenger.showSnackBar(SnackBar(content: Text('已导入 $n 个源，现在可以直接聚合搜索')));
   }
 
   Future<void> _editSource(Source? existing) async {

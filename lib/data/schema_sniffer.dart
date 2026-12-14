@@ -176,10 +176,22 @@ class SchemaSniffer {
 
     var plays = parsePlays(_readRaw(item, ov['plays'], (k) => _playKeys.hasMatch(k)));
 
-    // 播放字段没命中时，退一步：任何「值里带一堆 URL」的字段都当成播放地址
+    // 第一个 play 键字段不一定是地址本体 —— 苹果CMS 的 vod_play_from 是
+    // 线路名（"wjm3u8"），解析不出任何 plays。把所有 play 样子的字段挨个试一遍。
     if (plays.isEmpty) {
-      for (final v in item.values) {
-        plays = parsePlays(v);
+      for (final e in item.entries) {
+        if (!_playKeys.hasMatch(e.key)) continue;
+        plays = parsePlays(e.value);
+        if (plays.isNotEmpty) break;
+      }
+    }
+
+    // 还是空：任何「值里带一堆 URL」的字段都当成播放地址，
+    // 但跳过封面类键 —— 否则 CMS 响应会按字段顺序把 vod_pic 当成播放地址。
+    if (plays.isEmpty) {
+      for (final e in item.entries) {
+        if (_posterKeys.hasMatch(e.key)) continue;
+        plays = parsePlays(e.value);
         if (plays.isNotEmpty) break;
       }
     }
@@ -214,21 +226,18 @@ class SchemaSniffer {
 
       // `第01集$http://a#第02集$http://b`
       if (s.contains('#') || s.contains(r'$')) {
-        final out = <PlayEntry>[];
-        for (final part in s.split('#')) {
-          final p = part.trim();
-          if (p.isEmpty) continue;
-          final dollar = p.indexOf(r'$');
-          if (dollar >= 0) {
-            final label = p.substring(0, dollar).trim();
-            final url = p.substring(dollar + 1).trim();
-            if (looksLikeUrl(url)) {
-              out.add(PlayEntry(label: label.isEmpty ? '播放 ${out.length + 1}' : label, url: url));
-            }
-          } else if (looksLikeUrl(p)) {
-            out.add(PlayEntry(label: '播放 ${out.length + 1}', url: p));
+        // 苹果CMS 多线路形态：`线路1内容|线路2内容`。必须先把组拆开挑一组，
+        // 否则 '|' 会粘在前一组最后一条 URL 的尾巴上，产出坏地址。
+        // 组间取舍：谁解析出的有效地址多算谁（并列取靠前的，通常是主线路）。
+        if (s.contains('|')) {
+          var best = const <PlayEntry>[];
+          for (final g in s.split('|')) {
+            final entries = _parseHashGroup(g);
+            if (entries.length > best.length) best = entries;
           }
+          if (best.isNotEmpty) return best;
         }
+        final out = _parseHashGroup(s);
         if (out.isNotEmpty) return out;
       }
 
@@ -261,6 +270,28 @@ class SchemaSniffer {
     }
 
     return const [];
+  }
+
+  /// 解析一段用 `#` 分隔的播放串（可含 `标签$地址`）。
+  /// 从 [parsePlays] 的字符串分支拆出来，让 `线路1|线路2` 的多线路
+  /// 形态能先按组拆开再逐组解析。
+  static List<PlayEntry> _parseHashGroup(String s) {
+    final out = <PlayEntry>[];
+    for (final part in s.split('#')) {
+      final p = part.trim();
+      if (p.isEmpty) continue;
+      final dollar = p.indexOf(r'$');
+      if (dollar >= 0) {
+        final label = p.substring(0, dollar).trim();
+        final url = p.substring(dollar + 1).trim();
+        if (looksLikeUrl(url)) {
+          out.add(PlayEntry(label: label.isEmpty ? '播放 ${out.length + 1}' : label, url: url));
+        }
+      } else if (looksLikeUrl(p)) {
+        out.add(PlayEntry(label: '播放 ${out.length + 1}', url: p));
+      }
+    }
+    return out;
   }
 
   // ------------------------------------------------------------ 小工具

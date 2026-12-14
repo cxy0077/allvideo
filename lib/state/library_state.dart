@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../core/episode.dart';
 import '../data/repository.dart';
+import '../data/subscription.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
 
@@ -231,6 +232,16 @@ class LibraryState extends ChangeNotifier {
   Future<void> updateApiSource(String id, {String? name, ApiSourceConfig? config}) async {
     await repository.updateApiSource(id, name: name, config: config);
     await reloadSources();
+  }
+
+  /// 订阅导入用的批量入库：逐条写入，最后只刷一次源列表 ——
+  /// 一次导几十个源时，不能每条都触发一轮 reloadSources + 全树重建。
+  Future<int> addApiSources(List<SubSite> sites) async {
+    for (final s in sites) {
+      await repository.addApiSource(name: s.name, baseUrl: s.baseUrl, config: s.config);
+    }
+    await reloadSources();
+    return sites.length;
   }
 
   Future<void> setAutoplayNext(bool v) async {    _autoplayNext = v;
