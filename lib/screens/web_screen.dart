@@ -26,12 +26,20 @@ class WebScreen extends StatefulWidget {
 
 class _WebScreenState extends State<WebScreen> {
   final TextEditingController _url = TextEditingController();
-  late final WebViewController _controller;
+
+  /// webview_flutter 只有 Android / iOS / macOS 实现。Windows / Linux 上
+  /// WebViewPlatform.instance 为 null，构造 WebViewController() 会直接抛 ——
+  /// 而这一页被 IndexedStack 常驻保活，initState 开机就跑，不做这个判定
+  /// 整个「网页」tab 在桌面端就是一块 ErrorWidget（build 里再判已经晚了）。
+  static bool get _supported => !Platform.isWindows && !Platform.isLinux;
+
+  WebViewController? _controller;
   bool _loading = false;
 
   @override
   void initState() {
     super.initState();
+    if (!_supported) return;
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(NavigationDelegate(
@@ -58,26 +66,28 @@ class _WebScreenState extends State<WebScreen> {
   }
 
   void _go(String raw) {
+    final c = _controller;
+    if (c == null) return;
     var u = raw.trim();
     if (u.isEmpty) return;
     if (!u.startsWith('http://') && !u.startsWith('https://')) u = 'https://$u';
     final uri = Uri.tryParse(u);
     if (uri == null || !uri.hasAuthority) return;
     FocusScope.of(context).unfocus();
-    _controller.loadRequest(uri);
+    c.loadRequest(uri);
   }
 
   Future<void> _back() async {
-    if (await _controller.canGoBack()) {
-      await _controller.goBack();
+    final c = _controller;
+    if (c == null) return;
+    if (await c.canGoBack()) {
+      await c.goBack();
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    // webview_flutter 只有 Android / iOS / macOS 实现，Windows / Linux 上
-    // WebViewWidget 会直接抛 MissingPluginException，得给占位页
-    final supported = !Platform.isWindows && !Platform.isLinux;
+    final controller = _controller;
 
     return PopScope(
       // 系统返回键：先退网页历史，退无可退才离开 App。
@@ -85,8 +95,8 @@ class _WebScreenState extends State<WebScreen> {
       canPop: !widget.isActive,
       onPopInvokedWithResult: (didPop, _) async {
         if (didPop || !widget.isActive) return;
-        if (await _controller.canGoBack()) {
-          await _controller.goBack();
+        if (controller != null && await controller.canGoBack()) {
+          await controller.goBack();
         } else if (context.mounted) {
           Navigator.of(context).pop();
         }
@@ -130,14 +140,15 @@ class _WebScreenState extends State<WebScreen> {
               IconButton(
                 tooltip: '刷新',
                 icon: const Icon(Icons.refresh, size: 20),
-                onPressed: () => _controller.reload(),
+                onPressed: () => _controller?.reload(),
               ),
             PopupMenuButton<String>(
               color: kElevatedSurfaceColor,
               icon: const Icon(Icons.more_vert, size: 20, color: Colors.white70),
               onSelected: (v) async {
                 if (v == 'forward') {
-                  if (await _controller.canGoForward()) await _controller.goForward();
+                  final c = _controller;
+                  if (c != null && await c.canGoForward()) await c.goForward();
                 } else if (v == 'back') {
                   await _back();
                 } else if (v == 'copy') {
@@ -155,8 +166,8 @@ class _WebScreenState extends State<WebScreen> {
             ),
           ],
         ),
-        body: supported
-            ? WebViewWidget(controller: _controller)
+        body: controller != null
+            ? WebViewWidget(controller: controller)
             : const EmptyState(
                 icon: Icons.public_off,
                 title: '此平台不支持内置浏览器',

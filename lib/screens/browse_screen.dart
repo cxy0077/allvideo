@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/llm_defaults.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
+import '../data/aggregator.dart';
 import '../data/api_client.dart';
 import '../data/llm_mapper.dart';
 import '../models/api_source.dart';
@@ -11,6 +12,9 @@ import '../state/library_state.dart';
 import '../widgets/media_card.dart';
 
 /// 「浏览」页：下拉框切换自定义 API 源 -> 搜索 -> 结果网格 -> 点开播放。
+///
+/// ≥2 个源时默认进入「聚合 · 全部源」模式：一次搜索并行打所有源，
+/// 结果按剧名归组（[Aggregator]），一张卡片 = 一部剧，点开可挑线路（源）。
 ///
 /// 接口长什么样由 [SchemaSniffer] 现场猜，这里不内置任何站点 schema。
 class BrowseScreen extends StatefulWidget {
@@ -21,9 +25,15 @@ class BrowseScreen extends StatefulWidget {
 }
 
 class _BrowseScreenState extends State<BrowseScreen> {
+  /// 下拉框里「聚合 · 全部源」的哨兵值，不会和任何真实源 id 撞上。
+  static const String _kAll = '__all__';
+
   final TextEditingController _query = TextEditingController();
   String? _sourceId;
-  List<UnifiedMedia> _results = const [];
+  List<SeriesHit> _hits = const [];
+  List<String> _failed = const [];
+  int _done = 0;
+  int _total = 0;
   bool _searching = false;
   String? _error;
   String? _openingId;
@@ -44,49 +54,77 @@ class _BrowseScreenState extends State<BrowseScreen> {
     return null;
   }
 
-  /// 用户还没选过时默认落到第一个源上。build 和 _search 都必须走这里，
-  /// 否则下拉框显示着第一个源、搜索却报「先选一个源」。
+  /// 用户还没选过时：≥2 个源默认落到「聚合 · 全部源」（这是本页的主打能力），
+  /// 单源退回它自己。build 和 _search 都必须走这里，
+  /// 否则下拉框显示着一个值、搜索却按另一个值跑。
   String? _resolvedSourceId() {
-    if (_sourceId != null && _source(_sourceId) != null) return _sourceId;
     final sources = _apiSources;
-    return sources.isEmpty ? null : sources.first.id;
+    if (sources.isEmpty) return null;
+    if (_sourceId == _kAll) return sources.length >= 2 ? _kAll : sources.first.id;
+    if (_sourceId != null && _source(_sourceId) != null) return _sourceId;
+    return sources.length >= 2 ? _kAll : sources.first.id;
   }
 
   Future<void> _search() async {
     final q = _query.text.trim();
-    final src = _source(_resolvedSourceId());
-    if (src == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('先在右上角下拉框里选一个源')));
+    final sel = _resolvedSourceId();
+    if (sel == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('先添加一个 API 源')));
       return;
     }
     if (q.isEmpty) return;
 
+    final all = _apiSources;
+    final targets = sel == _kAll ? all : all.where((s) => s.id == sel).toList();
+    if (targets.isEmpty) return;
+
     FocusScope.of(context).unfocus();
+    // 累积器放在闭包外，onSourceDone 每源返回就合并一次（增量渲染，
+    // 慢源不拖住快源的结果展示）。
+    final found = <SourcedMedia>[];
+    final failed = <String>[];
     setState(() {
       _searching = true;
       _error = null;
-      _results = const [];
+      _hits = const [];
+      _failed = const [];
+      _done = 0;
+      _total = targets.length;
     });
 
-    final cfg = ApiSourceConfig.decode(src.configJson);
-    final r = await ApiClient.search(cfg, src.location, q, sourceName: src.name);
-
+    await Aggregator.searchAll(targets, q, onSourceDone: (o) {
+      if (!mounted) return;
+      if (o.ok) {
+        found.addAll(o.result.items.map((m) => SourcedMedia(source: o.source, media: m)));
+      } else {
+        failed.add('${o.source.name}（${o.result.error}）');
+      }
+      setState(() {
+        _done++;
+        _hits = Aggregator.groupBySeries(found);
+        _failed = List.of(failed);
+      });
+    });
     if (!mounted) return;
+
     setState(() {
       _searching = false;
-      _error = r.ok ? null : r.error;
-      _results = r.items;
+      _hits = Aggregator.groupBySeries(found);
+      _failed = List.of(failed);
+      // 全部源都失败才当作整体失败；部分失败只走顶部横幅，不阻塞成功结果
+      _error = found.isEmpty && failed.isNotEmpty
+          ? '${failed.length} 个源都没返回结果：\n${failed.join('\n')}'
+          : null;
     });
   }
 
-  Future<void> _open(UnifiedMedia m) async {
-    final src = _source(_resolvedSourceId());
-    if (src == null) return;
+  Future<void> _open(SourcedMedia sm) async {
+    final src = sm.source;
     final state = LibraryState.of(context, listen: false);
     final messenger = ScaffoldMessenger.of(context);
 
-    setState(() => _openingId = m.id);
-    var media = m;
+    setState(() => _openingId = sm.openKey);
+    var media = sm.media;
     if (!media.hasPlays) {
       media = await ApiClient.detail(
         ApiSourceConfig.decode(src.configJson),
@@ -111,11 +149,70 @@ class _BrowseScreenState extends State<BrowseScreen> {
       sourceName: src.name,
       sourceId: src.id,
     );
-    // 落库一次，播放进度和收藏才能记住（id 按 url 稳定，重复打开不会翻倍）
+    // 落库一次，播放进度和收藏才能记住（id 按 url 稳定，重复打开不会翻倍）。
+    // 注意：搜索结果本身不落库，只有点开才 upsert —— 否则聚合搜索会把库灌满。
     await state.repository.upsertItems(items);
     await state.reloadItems();
     if (!mounted) return;
     await openPlayer(context, items, 0);
+  }
+
+  /// 多源卡片点开后的「选线路」弹层：每行 = 源名 + 该源里的条目标题。
+  Future<void> _pickEntry(SeriesHit hit) async {
+    final picked = await showModalBottomSheet<SourcedMedia>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.6,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Text(
+                  hit.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: Text(
+                  '${hit.entries.length} 个源有这部剧，挑一条线路',
+                  style: const TextStyle(color: Colors.white38, fontSize: 12),
+                ),
+              ),
+              Expanded(
+                child: ListView(
+                  children: [
+                    for (final e in hit.entries)
+                      ListTile(
+                        leading: const Icon(Icons.cloud_outlined, color: Colors.white54, size: 20),
+                        title: Text(e.source.name,
+                            style: const TextStyle(color: Colors.white, fontSize: 14)),
+                        subtitle: Text(
+                          e.media.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white38, fontSize: 11),
+                        ),
+                        trailing: e.media.plays.length > 1
+                            ? Chip2(label: '${e.media.plays.length} 集')
+                            : null,
+                        onTap: () => Navigator.of(ctx).pop(e),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _open(picked);
   }
 
   @override
@@ -136,12 +233,18 @@ class _BrowseScreenState extends State<BrowseScreen> {
                   iconEnabledColor: Colors.white70,
                   style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700),
                   items: [
+                    if (sources.length >= 2)
+                      const DropdownMenuItem(
+                        value: _kAll,
+                        child: Text('聚合 · 全部源', overflow: TextOverflow.ellipsis),
+                      ),
                     for (final s in sources)
                       DropdownMenuItem(value: s.id, child: Text(s.name, overflow: TextOverflow.ellipsis)),
                   ],
                   onChanged: (v) => setState(() {
                     _sourceId = v;
-                    _results = const [];
+                    _hits = const [];
+                    _failed = const [];
                     _error = null;
                   }),
                 ),
@@ -203,11 +306,11 @@ class _BrowseScreenState extends State<BrowseScreen> {
       );
     }
 
-    if (_searching && _results.isEmpty) {
+    if (_searching && _hits.isEmpty) {
       return const Center(child: CircularProgressIndicator(strokeWidth: 2));
     }
 
-    if (_error != null) {
+    if (_error != null && _hits.isEmpty) {
       return EmptyState(
         icon: Icons.error_outline,
         title: '搜索失败',
@@ -220,76 +323,130 @@ class _BrowseScreenState extends State<BrowseScreen> {
       );
     }
 
-    if (_results.isEmpty) {
+    if (_hits.isEmpty) {
       return const EmptyState(
         icon: Icons.travel_explore,
         title: '输入关键词搜一下',
-        hint: '搜索结果会按接口返回的内容自动识别标题、封面和播放地址',
+        hint: '聚合模式会同时搜所有 API 源，\n同一部剧在不同源的结果会归到一张卡片上',
       );
     }
 
-    return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 150,
-        mainAxisSpacing: 14,
-        crossAxisSpacing: 10,
-        childAspectRatio: 0.56,
-      ),
-      itemCount: _results.length,
-      itemBuilder: (_, i) {
-        final m = _results[i];
-        return GestureDetector(
-          onTap: () => _open(m),
-          child: Stack(
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ClipRRect(
-                    borderRadius: kCardRadius,
-                    child: m.poster != null && m.poster!.isNotEmpty
-                        ? AspectRatio(
-                            aspectRatio: 2 / 3,
-                            child: Image.network(
-                              m.poster!,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => PosterFallback(title: m.title),
-                            ),
-                          )
-                        : PosterFallback(title: m.title),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    m.title,
+    return Column(
+      children: [
+        if (_searching)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(strokeWidth: 1.5, color: Colors.white38),
+                ),
+                const SizedBox(width: 8),
+                Text('已返回 $_done/$_total 个源',
+                    style: const TextStyle(color: Colors.white38, fontSize: 11)),
+              ],
+            ),
+          ),
+        if (_failed.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: Row(
+              children: [
+                const Icon(Icons.warning_amber_rounded, size: 13, color: Colors.white30),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${_failed.length} 个源没返回：${_failed.join('、')}',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 13, height: 1.25, color: Colors.white),
-                  ),
-                  if (m.group != null)
-                    Text(m.group!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 11, color: Colors.white38)),
-                ],
-              ),
-              if (_openingId == m.id)
-                Positioned.fill(
-                  child: Container(
-                    decoration: BoxDecoration(color: Colors.black54, borderRadius: kCardRadius),
-                    child: const Center(
-                      child: SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
-                      ),
-                    ),
+                    style: const TextStyle(color: Colors.white30, fontSize: 11),
                   ),
                 ),
-            ],
+              ],
+            ),
           ),
-        );
-      },
+        Expanded(
+          child: GridView.builder(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 150,
+              mainAxisSpacing: 14,
+              crossAxisSpacing: 10,
+              childAspectRatio: 0.56,
+            ),
+            itemCount: _hits.length,
+            itemBuilder: (_, i) {
+              final hit = _hits[i];
+              final opening = hit.entries.any((e) => e.openKey == _openingId);
+              return GestureDetector(
+                onTap: () => hit.entries.length == 1 ? _open(hit.entries.first) : _pickEntry(hit),
+                child: Stack(
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ClipRRect(
+                          borderRadius: kCardRadius,
+                          child: Stack(
+                            children: [
+                              hit.poster != null
+                                  ? AspectRatio(
+                                      aspectRatio: 2 / 3,
+                                      child: Image.network(
+                                        hit.poster!,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, __, ___) => PosterFallback(title: hit.title),
+                                      ),
+                                    )
+                                  : PosterFallback(title: hit.title),
+                              if (hit.entries.length > 1)
+                                Positioned(
+                                  top: 6,
+                                  left: 6,
+                                  child: Chip2(label: '${hit.entries.length} 源'),
+                                ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          hit.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13, height: 1.25, color: Colors.white),
+                        ),
+                        Text(
+                          hit.entries.length == 1
+                              ? hit.entries.first.source.name
+                              : '${hit.entries.map((e) => e.source.name).toSet().length} 个源可选',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11, color: Colors.white38),
+                        ),
+                      ],
+                    ),
+                    if (opening)
+                      Positioned.fill(
+                        child: Container(
+                          decoration: BoxDecoration(color: Colors.black54, borderRadius: kCardRadius),
+                          child: const Center(
+                            child: SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 
@@ -401,7 +558,12 @@ class _BrowseScreenState extends State<BrowseScreen> {
                   onPressed: () async {
                     Navigator.of(ctx).pop();
                     await state.deleteSource(s);
-                    if (mounted) setState(() => _results = const []);
+                    if (mounted) {
+                      setState(() {
+                        _hits = const [];
+                        _failed = const [];
+                      });
+                    }
                   },
                 ),
                 onTap: () => Navigator.of(ctx).pop('edit:${s.id}'),

@@ -108,6 +108,29 @@ String _seriesName(String title, int start, int end) {
   return s.isEmpty ? title : s;
 }
 
+/// 键归一化要抹掉的空白与标点。比 _seriesName 里那组更宽：跨源比较时
+/// 「庆余年: 第一季」「庆余年（第一季）」「庆余年」应该是同一个键。
+final _keyPunct = RegExp(
+  r'[\s._\-·•:：,，、!！?？~～()（）\[\]【】<>《》\'"""\/\\|+*#@$%^&={}]+',
+);
+
+/// 把标题归一化成「跨源分组 / 匹配键」：剥掉集数、季号、发行标签、
+/// 大小写、空白与标点，只留剧名本体。聚合搜索用它把不同源里的同一部剧
+/// 并进一组，播放页换源用它到其他源反查同一部剧。纯本地字符串计算。
+///
+/// 已知局限（有意不做）：繁简、中英译名、跨站别名会得到不同的键 ——
+/// 匹配不上就不硬凑，用户在候选列表里手选，不引入模糊匹配或网络元数据。
+String normalizeSeriesKey(String title) {
+  final info = parseEpisode(title);
+  final base = info != null ? info.seriesName : title;
+  final s = base
+      .replaceAll(_releaseTags, ' ')
+      .replaceAll(_seasonCn, ' ')
+      .toLowerCase()
+      .replaceAll(_keyPunct, '');
+  return s.isEmpty ? title.trim().toLowerCase() : s;
+}
+
 int? _parseNumber(String s) {
   // 全角数字先转半角
   final ascii = s.replaceAllMapped(

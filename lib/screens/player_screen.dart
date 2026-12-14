@@ -8,7 +8,10 @@ import 'package:media_kit_video/media_kit_video.dart';
 import '../core/episode.dart';
 import '../core/format.dart';
 import '../core/theme.dart';
+import '../data/aggregator.dart';
+import '../data/api_client.dart';
 import '../data/repository.dart';
+import '../models/api_source.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
 
@@ -40,6 +43,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
   late bool _autoplayNext;
   late int _resumeThresholdSec;
 
+  /// widget.items 的 State 内可变副本。换源会整体替换这份列表 ——
+  /// 选集墙 / 上下一集 / 自动连播读的都是它，替换后自动落到新源上。
+  late List<MediaItem> _items;
+
+  /// 进页时的 API 源快照（listen:false，沿用 repo/autoplayNext 的模式）。
+  /// 换源只在这个列表里找候选，播放中增删源不会半途改变行为。
+  late List<Source> _apiSources;
+
+  /// 换源搜索/切换进行中，盖一层转圈防重复触发。
+  bool _switching = false;
+
   int _index = 0;
   bool _controlsVisible = true;
   bool _scrubbing = false;
@@ -56,7 +70,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   String? _flash;
   Offset? _doubleTapAt;
 
-  MediaItem get _current => widget.items[_index];
+  MediaItem get _current => _items[_index];
   bool get _isLive => _duration <= Duration.zero;
 
   /// 收藏状态以本地覆盖为准 —— `widget.items` 是进播放页时的快照，
@@ -68,7 +82,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void initState() {
     super.initState();
 
-    final n = widget.items.length;
+    _items = List.of(widget.items);
+    final n = _items.length;
     // items 为空时 clamp(0, -1) 会抛 ArgumentError，先兜住。
     _index = n == 0 ? 0 : widget.initialIndex.clamp(0, n - 1);
 
@@ -76,6 +91,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _repo = state.repository;
     _autoplayNext = state.autoplayNext;
     _resumeThresholdSec = state.resumeThresholdSec;
+    _apiSources = state.apiSources;
 
     _controller = VideoController(_player);
     _bind();
@@ -123,9 +139,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }));
   }
 
-  Future<void> _open(int i, {bool resume = true}) async {
-    if (i < 0 || i >= widget.items.length) return;
-    final item = widget.items[i];
+  /// [forceStart] 是给换源用的显式起播位：新 upsert 的条目快照进度是 0，
+  /// 只靠 resume 分支永远不会续播；显式位置直接进 mpv 的 start 属性
+  /// （demuxer 级快速起播，不是「从头播再 seek」）。
+  Future<void> _open(int i, {bool resume = true, Duration? forceStart}) async {
+    if (i < 0 || i >= _items.length) return;
+    final item = _items[i];
 
     setState(() {
       _index = i;
@@ -135,8 +154,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _favOverride = null;
     });
 
-    Duration? start;
-    if (resume && item.hasProgress && !item.isFinished) {
+    Duration? start = forceStart;
+    if (start == null && resume && item.hasProgress && !item.isFinished) {
       final p = Duration(milliseconds: item.progressMs);
       final d = Duration(milliseconds: item.durationMs);
       final tail = Duration(seconds: _resumeThresholdSec);
@@ -164,7 +183,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _save() async {
-    if (widget.items.isEmpty) return;
+    if (_items.isEmpty) return;
     final id = _current.id;
     final p = _position.inMilliseconds;
     final d = _duration.inMilliseconds;
@@ -182,7 +201,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final d = _duration.inMilliseconds;
     if (d > 0) await _repo.saveProgress(_current.id, d, d);
     if (!mounted) return;
-    if (_autoplayNext && _index + 1 < widget.items.length) {
+    if (_autoplayNext && _index + 1 < _items.length) {
       _showFlash('下一集');
       await _open(_index + 1, resume: false);
     } else {
@@ -267,7 +286,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final items = widget.items;
+    final items = _items;
 
     // 正常流程不会走到这里（openPlayer 只在非空列表上调用），但 _current 会
     // 直接下标越界，兜一层比崩溃强。
@@ -349,6 +368,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     child: Text(_flash!,
                         style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
                   ),
+                ),
+              ),
+
+            // 换源进行中：盖一层半透明转圈，顺便挡住手势防重复触发
+            if (_switching)
+              Container(
+                color: Colors.black54,
+                alignment: Alignment.center,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: const [
+                    SizedBox(
+                      width: 34,
+                      height: 34,
+                      child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white70),
+                    ),
+                    SizedBox(height: 12),
+                    Text('正在其他源查找同一集…',
+                        style: TextStyle(color: Colors.white70, fontSize: 13)),
+                  ],
                 ),
               ),
 
@@ -447,7 +486,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   ),
                   if (items.length > 1)
                     Text(
-                      '${_index + 1} / ${items.length}',
+                      _sourceSuffix(items.length),
                       style: const TextStyle(color: Colors.white54, fontSize: 11),
                     ),
                 ],
@@ -471,6 +510,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 PopupMenuItem(value: 'sub', child: Text('字幕轨', style: TextStyle(color: Colors.white))),
                 PopupMenuItem(value: 'aud', child: Text('音轨', style: TextStyle(color: Colors.white))),
               ],
+            ),
+            IconButton(
+              tooltip: _canSwitch ? '换源' : '没有其他 API 源可切换',
+              onPressed: _canSwitch && !_switching ? _switchSource : null,
+              icon: Icon(Icons.swap_horiz, color: _canSwitch ? Colors.white : Colors.white24),
             ),
             IconButton(
               tooltip: '选集',
@@ -673,6 +717,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 icon: const Icon(Icons.refresh, size: 18),
                 label: const Text('重试'),
               ),
+              if (_canSwitch)
+                OutlinedButton.icon(
+                  onPressed: _switching ? null : _switchSource,
+                  icon: const Icon(Icons.swap_horiz, size: 18),
+                  label: const Text('换个源'),
+                ),
               FilledButton.icon(
                 onPressed: () => Navigator.of(context).maybePop(),
                 icon: const Icon(Icons.close, size: 18),
@@ -890,12 +940,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      for (var i = 0; i < widget.items.length; i++)
+                      for (var i = 0; i < _items.length; i++)
                         ChoiceChip(
                           selected: i == _index,
                           showCheckmark: false,
                           label: Text(
-                            _epLabel(widget.items[i], i),
+                            _epLabel(_items[i], i),
                             style: TextStyle(
                               fontSize: 12,
                               color: i == _index ? Colors.black : Colors.white70,
@@ -910,6 +960,243 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             Navigator.of(ctx).pop();
                             _jumpTo(i);
                           },
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ 换源
+
+  /// 存在「当前条目所属源之外」的 API 源才可切换。当前条目来自
+  /// m3u / 本地文件（sourceId 不在 apiSources 里）时也允许 —— 按标题
+  /// 去 API 源里找同名影片是合理的。
+  bool get _canSwitch {
+    if (_apiSources.isEmpty || _items.isEmpty) return false;
+    final cur = _current.sourceId;
+    return _apiSources.any((s) => s.id != cur);
+  }
+
+  /// 顶栏副标题「3 / 12 · 源A」：当前条目属于某个 API 源时带上源名。
+  String _sourceSuffix(int n) {
+    final base = '${_index + 1} / $n';
+    final id = _current.sourceId;
+    if (id == null) return base;
+    for (final s in _apiSources) {
+      if (s.id == id) return '$base · ${s.name}';
+    }
+    return base;
+  }
+
+  /// 到其它 API 源里找同一部剧的同一集：搜索 -> 候选列表 -> 用户挑源 ->
+  /// （必要时）补详情 -> 集数对齐 -> 落库 -> 带进度切换。
+  Future<void> _switchSource() async {
+    if (_switching || _items.isEmpty) return;
+    final others =
+        _apiSources.where((s) => s.id != _current.sourceId).take(Aggregator.maxSwitchSources).toList();
+    if (others.isEmpty) {
+      _showFlash('没有其他源');
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+
+    // toPlayerItems 拼的标题带「 · 」分隔符，剧名里可能粘着它，搜之前剥掉
+    final info = parseEpisode(_current.title);
+    final query = ((info?.seriesName ?? _current.title))
+        .replaceAll('·', ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (query.isEmpty) return;
+
+    // 先把当前源的进度落盘：切走之后想切回来，还能停在原位置
+    await _save();
+    if (!mounted) return;
+
+    setState(() => _switching = true);
+    final outcomes = await Aggregator.searchAll(others, query);
+    final cands = Aggregator.sameSeries(outcomes, _current.title);
+    if (!mounted) return;
+    setState(() => _switching = false);
+
+    if (cands.isEmpty) {
+      final failed = outcomes.where((o) => !o.ok).length;
+      messenger.showSnackBar(SnackBar(
+        content: Text(failed == outcomes.length && outcomes.isNotEmpty
+            ? '其它源都没响应，暂时换不了'
+            : '没在其它源找到「$query」的同一集'),
+        duration: const Duration(seconds: 4),
+      ));
+      return;
+    }
+
+    final picked = await _showSourceSheet(cands);
+    if (picked == null || !mounted) return;
+    await _switchTo(picked);
+  }
+
+  Future<SourcedMedia?> _showSourceSheet(List<SourcedMedia> cands) {
+    return showModalBottomSheet<SourcedMedia>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.6,
+          child: Column(
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(14),
+                child: Text('选择线路',
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+              ),
+              Expanded(
+                child: ListView(
+                  children: [
+                    for (final c in cands)
+                      ListTile(
+                        leading:
+                            const Icon(Icons.cloud_outlined, color: Colors.white54, size: 20),
+                        title: Text(c.source.name,
+                            style: const TextStyle(color: Colors.white, fontSize: 14)),
+                        subtitle: Text(
+                          c.media.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white38, fontSize: 11),
+                        ),
+                        trailing: c.media.plays.length > 1
+                            ? Text('${c.media.plays.length} 集',
+                                style: const TextStyle(color: Colors.white38, fontSize: 11))
+                            : null,
+                        onTap: () => Navigator.of(ctx).pop(c),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 执行切换：补详情（如需）-> 集数对齐 -> 落库 -> 迁移进度 -> 重新起播。
+  Future<void> _switchTo(SourcedMedia sm) async {
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _switching = true);
+
+    var media = sm.media;
+    if (!media.hasPlays) {
+      try {
+        media = await ApiClient.detail(
+          ApiSourceConfig.decode(sm.source.configJson),
+          sm.source.location,
+          media,
+          sourceName: sm.source.name,
+        ).timeout(Aggregator.detailTimeout);
+      } catch (_) {
+        // 详情失败按「没拿到播放地址」统一处理，下面有提示
+      }
+    }
+    if (!mounted) return;
+
+    if (!media.hasPlays) {
+      setState(() => _switching = false);
+      messenger.showSnackBar(const SnackBar(content: Text('这个源没拿到播放地址')));
+      return;
+    }
+
+    final match = Aggregator.matchEpisode(
+      currentTitle: _current.title,
+      currentIndex: _index,
+      currentListLen: _items.length,
+      candidate: media,
+    );
+
+    var idx = match.index;
+    if (match.confidence == MatchConfidence.none && media.plays.length > 1) {
+      // 匹配拿不准 → 绝不自动猜，弹选集让用户自己点
+      setState(() => _switching = false);
+      final picked = await _showPlayPicker(media);
+      if (picked == null || !mounted) return;
+      idx = picked;
+      setState(() => _switching = true);
+    }
+
+    final pos = _position;
+    final dur = _duration;
+    final items = media.toPlayerItems(
+      sourceKey: 'api:${sm.source.id}',
+      sourceName: sm.source.name,
+      sourceId: sm.source.id,
+    );
+    if (items.isEmpty) {
+      if (!mounted) return;
+      setState(() => _switching = false);
+      return;
+    }
+    idx = idx.clamp(0, items.length - 1);
+
+    await _repo.upsertItems(items);
+    // 新条目快照进度是 0，必须把当前位置显式搬过去 ——
+    // 这样「继续观看」和下次从这个源打开都能续上。
+    final resumePos = (dur > Duration.zero && pos > Duration.zero) ? pos : null;
+    if (resumePos != null) {
+      await _repo.saveProgress(items[idx].id, pos.inMilliseconds, dur.inMilliseconds);
+    }
+    if (!mounted) return;
+
+    setState(() {
+      _switching = false;
+      _items = items;
+      _index = idx; // 先夹好，避免 build 在 _open 之前用旧下标越界
+      _error = null;
+    });
+    _showFlash('已切到 ${sm.source.name}');
+    await _open(idx, resume: false, forceStart: resumePos);
+  }
+
+  /// 集数对不上时的手动兜底：把这个源的线路列出来让用户自己点。
+  Future<int?> _showPlayPicker(UnifiedMedia media) {
+    return showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.6,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(14),
+                child: Text('「${media.title}」没能自动对上集数，请手动选择',
+                    style: const TextStyle(
+                        color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14)),
+              ),
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (var i = 0; i < media.plays.length; i++)
+                        ChoiceChip(
+                          selected: false,
+                          showCheckmark: false,
+                          label: Text(media.plays[i].label,
+                              style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                          backgroundColor: kElevatedSurfaceColor,
+                          side: BorderSide.none,
+                          shape:
+                              RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          onSelected: (_) => Navigator.of(ctx).pop(i),
                         ),
                     ],
                   ),
