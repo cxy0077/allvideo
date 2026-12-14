@@ -251,6 +251,32 @@ class LibraryState extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ------------------------------------------------------------ 跨页跳转
+
+  String? _pendingBrowseQuery;
+  int? _pendingTab;
+
+  /// 网页 tab「找资源」：把提取到的剧名送去浏览页并请求切到那个 tab。
+  /// ShellScreen 消费 [_pendingTab]，BrowseScreen 消费 [_pendingBrowseQuery]，
+  /// 各自取出即置空，保证只触发一次。
+  void requestBrowseSearch(String query) {
+    _pendingBrowseQuery = query;
+    _pendingTab = 1; // 底栏顺序：0 首页 / 1 浏览 / 2 网页 / 3 源 / 4 我的
+    notifyListeners();
+  }
+
+  String? consumePendingBrowseQuery() {
+    final q = _pendingBrowseQuery;
+    _pendingBrowseQuery = null;
+    return q;
+  }
+
+  int? consumePendingTab() {
+    final t = _pendingTab;
+    _pendingTab = null;
+    return t;
+  }
+
   // ------------------------------------------------------------ inheritance
 
   static Widget wrap({required LibraryState state, required Widget child}) =>

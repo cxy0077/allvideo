@@ -44,6 +44,19 @@ class _BrowseScreenState extends State<BrowseScreen> {
     super.dispose();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 网页 tab「找资源」入口：消费外部注入的搜索词，强制聚合模式并发起搜索。
+    // IndexedStack 保活了本页，切 tab 前这里就已经收到通知开始搜了。
+    final q = LibraryState.of(context).consumePendingBrowseQuery();
+    if (q != null && q.trim().isNotEmpty) {
+      _query.text = q.trim();
+      _sourceId = _kAll;
+      _search();
+    }
+  }
+
   List<Source> get _apiSources => LibraryState.of(context).apiSources;
 
   Source? _source(String? id) {

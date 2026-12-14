@@ -6,6 +6,7 @@ import 'screens/home_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/sources_screen.dart';
 import 'screens/web_screen.dart';
+import 'state/library_state.dart';
 
 class AllVideoApp extends StatelessWidget {
   const AllVideoApp({super.key});
@@ -31,6 +32,16 @@ class ShellScreen extends StatefulWidget {
 
 class _ShellScreenState extends State<ShellScreen> {
   int _tab = 0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 网页 tab「找资源」等场景会调 LibraryState.requestBrowseSearch() 请求
+    // 编程切页。InheritedNotifier 的通知会让本页重建，这里消费一次切页请求。
+    // didChangeDependencies 之后必然紧跟 build，直接赋值即可，不用 setState。
+    final t = LibraryState.of(context).consumePendingTab();
+    if (t != null && t != _tab) _tab = t;
+  }
 
   @override
   Widget build(BuildContext context) {
