@@ -24,42 +24,69 @@ class EpisodeInfo {
 /// 第3集 / 第三集 / 第３集 / 第3话 / 第3期
 final _cnEp = RegExp(r'第\s*([0-9０-９]+|[一二三四五六七八九十百零两]+)\s*[集话話期回]');
 
-/// S01E05 / s1e5
-final _sxEy = RegExp(r'[Ss](\d{1,2})\s*[Ee](\d{1,3})');
+/// 第二季 / 第2季。中文季号必须单独认，否则「庆余年 第二季第3集」会把
+/// 「第二季」粘进剧名，和「庆余年 S02E03」分成两个组。
+final _seasonCn = RegExp(r'第\s*([0-9０-９]+|[一二三四五六七八九十]+)\s*季');
+
+/// S01E05 / s1e5。前后都要有边界：否则 'XS01E05X' 这种型号串会被 confidently
+/// 错 parse。Dart 的正则不用 lookbehind，用「开头或分隔符」吃掉前边界。
+final _sxEy = RegExp(r'(?:^|[\s._\-])([Ss](\d{1,2})\s*[Ee](\d{1,3}))(?![0-9])');
 
 /// 行首或分隔符后的 E12 / EP12 / ep12
 final _eOnly = RegExp(r'(?:^|[\s._\-])[Ee][Pp]?(\d{1,3})(?=[\s._\-]|$)');
 
+/// 发行标签和字幕组前缀。不剥掉的话「庆余年 第1集 1080p」和
+/// 「庆余年 第2集 720p」会算成两部剧。
+final _releaseTags = RegExp(
+  r'\[[^\]]*\]|(1080[pP]|720[pP]|2160[pP]|4[KK]|WEB[-_]?DL|HDTV|x26[45]|HEVC|AAC|DTS|BluRay|BDRip|HDR)',
+);
+
 EpisodeInfo? parseEpisode(String title) {
+  int? season;
+  var working = title;
+
+  // 先把中文季号摘出来记着，并从工作串里抹掉，免得粘进剧名
+  final sm = _seasonCn.firstMatch(title);
+  if (sm != null) {
+    season = _parseNumber(sm.group(1)!);
+    working = title.replaceRange(sm.start, sm.end, ' ');
+  }
+
   // S01E05 信息最全，优先
-  var m = _sxEy.firstMatch(title);
+  var m = _sxEy.firstMatch(working);
   if (m != null) {
+    final inner = m.group(1)!;
+    // 捕获组前面可能还有一个分隔符字符，算回内部串的真实起止位置
+    final s = m.start + (m.group(0)!.length - inner.length);
+    final e = s + inner.length;
     return EpisodeInfo(
-      seriesName: _seriesName(title, m.start, m.end),
-      season: int.tryParse(m.group(1)!),
-      episode: int.tryParse(m.group(2)!),
+      seriesName: _seriesName(working, s, e),
+      season: season ?? int.tryParse(m.group(2)!),
+      episode: int.tryParse(m.group(3)!),
       raw: title,
     );
   }
 
-  m = _cnEp.firstMatch(title);
+  m = _cnEp.firstMatch(working);
   if (m != null) {
     final ep = _parseNumber(m.group(1)!);
     if (ep != null) {
       return EpisodeInfo(
-        seriesName: _seriesName(title, m.start, m.end),
+        seriesName: _seriesName(working, m.start, m.end),
+        season: season,
         episode: ep,
         raw: title,
       );
     }
   }
 
-  m = _eOnly.firstMatch(title);
+  m = _eOnly.firstMatch(working);
   if (m != null) {
     final ep = int.tryParse(m.group(1)!);
     if (ep != null) {
       return EpisodeInfo(
-        seriesName: _seriesName(title, m.start, m.end),
+        seriesName: _seriesName(working, m.start, m.end),
+        season: season,
         episode: ep,
         raw: title,
       );
@@ -69,10 +96,13 @@ EpisodeInfo? parseEpisode(String title) {
   return null;
 }
 
-/// 去掉集数 token，把剩下的部分归一成剧名。
-/// 全去掉之后为空就退回原标题，保证不丢条目。
+/// 剧名取集数 token「前面」的那段 —— 后面通常跟着画质/发行标签。
+/// 前面为空（集数在开头）才退回后面那段。最后剥掉发行标签和字幕组前缀。
 String _seriesName(String title, int start, int end) {
-  final s = '${title.substring(0, start)} ${title.substring(end)}'
+  final before = title.substring(0, start).trim();
+  final base = before.isNotEmpty ? before : title.substring(end);
+  final s = base
+      .replaceAll(_releaseTags, ' ')
       .replaceAll(RegExp(r'[\s._\-]+'), ' ')
       .trim();
   return s.isEmpty ? title : s;

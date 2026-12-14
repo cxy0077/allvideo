@@ -20,11 +20,39 @@ void main() {
       expect(parseEpisode('某剧 第３集')!.episode, 3);
     });
 
-    test('S01E05 带季号', () {
+    test('S01E05 带季号，剧名只取集数 token 前面那段', () {
       final e = parseEpisode('Show Name S01E05 1080p');
       expect(e!.season, 1);
       expect(e.episode, 5);
-      expect(e.seriesName, 'Show Name 1080p');
+      expect(e.seriesName, 'Show Name');
+    });
+
+    test('画质标签不撕裂分组', () {
+      final a = parseEpisode('庆余年 第1集 1080p')!;
+      final b = parseEpisode('庆余年 第2集 720p')!;
+      expect(a.seriesName, '庆余年');
+      expect(b.seriesName, '庆余年');
+      expect(a.episode, 1);
+      expect(b.episode, 2);
+    });
+
+    test('字幕组前缀被剥掉', () {
+      expect(parseEpisode('[字幕组] 某剧 第4集')!.seriesName, '某剧');
+    });
+
+    test('中文季号 / 第N季 / SxxEyy 归到同一个剧名和季', () {
+      final a = parseEpisode('庆余年 第二季第3集')!;
+      final b = parseEpisode('庆余年 S02E03')!;
+      final c = parseEpisode('庆余年 第2季第3集')!;
+      for (final e in [a, b, c]) {
+        expect(e.seriesName, '庆余年');
+        expect(e.season, 2);
+        expect(e.episode, 3);
+      }
+    });
+
+    test('SxxEyy 前后没有边界就不解析', () {
+      expect(parseEpisode('XS01E05X'), isNull);
     });
 
     test('E12 / EP12', () {

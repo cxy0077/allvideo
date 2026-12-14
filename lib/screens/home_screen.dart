@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../core/episode.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
+import '../models/models.dart';
 import '../state/library_state.dart';
 import '../widgets/media_card.dart';
 
