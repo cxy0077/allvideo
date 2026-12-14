@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../core/llm_defaults.dart';
 import '../core/theme.dart';
+import '../data/llm_mapper.dart';
 import '../screens/api_log_screen.dart';
 import '../state/library_state.dart';
 
@@ -139,52 +141,79 @@ class _SettingsBody extends StatelessWidget {
     );
   }
 
-  /// 大模型映射的三个配置项，存本地 kv 表。密钥只落在这台设备的数据库里。
+  /// 大模型映射的配置项，存本地 kv 表。密钥只落在这台设备的数据库里，
+  /// 不进仓库、不进安装包。
   Future<void> _llmConfig(BuildContext context) async {
     final state = LibraryState.of(context, listen: false);
-    final endpoint =
-        TextEditingController(text: await state.repository.getSetting('llm_endpoint') ?? '');
-    final key = TextEditingController(text: await state.repository.getSetting('llm_key') ?? '');
-    final model = TextEditingController(text: await state.repository.getSetting('llm_model') ?? '');
+    final storedEndpoint = (await state.repository.getSetting('llm_endpoint') ?? '').trim();
+    final storedKey = (await state.repository.getSetting('llm_key') ?? '').trim();
+    final storedModel = (await state.repository.getSetting('llm_model') ?? '').trim();
+
+    // 对话框里显示「当前生效值」：kv 填过用 kv，没填回落到编译内置值
+    // （lib/core/llm_defaults.dart）。这个对话框就是改 url / token / model 三者的入口。
+    final endpoint = TextEditingController(
+        text: storedEndpoint.isNotEmpty ? storedEndpoint : LlmDefaults.endpoint);
+    final key = TextEditingController(text: storedKey.isNotEmpty ? storedKey : LlmDefaults.apiKey);
+    final model = TextEditingController(text: storedModel.isNotEmpty ? storedModel : LlmDefaults.model);
+    var proto = LlmMapper.parseProtocol(await state.repository.getSetting('llm_protocol'));
 
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
-        backgroundColor: kElevatedSurfaceColor,
-        title: const Text('大模型映射'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextFormField(
-              controller: endpoint,
-              style: const TextStyle(color: Colors.white),
-              keyboardType: TextInputType.url,
-              decoration: const InputDecoration(
-                hintText: 'chat completions 接口地址',
-                helperText: '任何 OpenAI 兼容的 /v1/chat/completions 端点',
-                helperMaxLines: 2,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+          backgroundColor: kElevatedSurfaceColor,
+          title: const Text('大模型映射'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<LlmProtocol>(
+                value: proto,
+                dropdownColor: kElevatedSurfaceColor,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+                decoration: const InputDecoration(labelText: '协议'),
+                items: const [
+                  DropdownMenuItem(value: LlmProtocol.auto, child: Text('自动（按地址判断）')),
+                  DropdownMenuItem(value: LlmProtocol.openai, child: Text('OpenAI 兼容')),
+                  DropdownMenuItem(value: LlmProtocol.anthropic, child: Text('Anthropic 兼容')),
+                ],
+                onChanged: (v) => setDialogState(() => proto = v ?? LlmProtocol.auto),
               ),
-            ),
-            const SizedBox(height: 10),
-            TextFormField(
-              controller: key,
-              obscureText: true,
-              style: const TextStyle(color: Colors.white),
-              decoration: const InputDecoration(hintText: 'API Key（只存本机）'),
-            ),
-            const SizedBox(height: 10),
-            TextFormField(
-              controller: model,
-              style: const TextStyle(color: Colors.white),
-              decoration: const InputDecoration(hintText: '模型名'),
-            ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: endpoint,
+                style: const TextStyle(color: Colors.white),
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                  hintText: '接口地址',
+                  helperText: 'OpenAI 填 …/chat/completions；Anthropic 填 base url，App 自己拼 /v1/messages',
+                  helperMaxLines: 2,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: key,
+                obscureText: true,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(
+                  hintText: 'API Key',
+                  helperText: '当前显示的是生效值（可能来自编译内置）。注意：清空保存会回落到内置值',
+                  helperMaxLines: 2,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: model,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(hintText: '模型名'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
           ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
-        ],
       ),
     );
 
@@ -192,6 +221,7 @@ class _SettingsBody extends StatelessWidget {
     final e = endpoint.text.trim();
     final k = key.text.trim();
     final m = model.text.trim();
+    final p = proto;
     endpoint.dispose();
     key.dispose();
     model.dispose();
@@ -200,6 +230,7 @@ class _SettingsBody extends StatelessWidget {
     await state.repository.setSetting('llm_endpoint', e);
     await state.repository.setSetting('llm_key', k);
     await state.repository.setSetting('llm_model', m);
+    await state.repository.setSetting('llm_protocol', LlmMapper.protocolKey(p));
   }
 
   Future<void> _confirmWipe(BuildContext context) async {
