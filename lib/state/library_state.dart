@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../core/episode.dart';
 import '../data/repository.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
@@ -70,7 +71,32 @@ class LibraryState extends ChangeNotifier {
     return list;
   }
 
-  /// 首页顶部那条「继续观看」横滑。只留没看完、且真的看了一会儿的。
+  /// 按剧名聚合：能解析出集数的按剧名归组，解析不出来的自成一组（用原标题做键）。
+  /// 组内按 季 → 集 → 标题 排序，这样把整组丢进播放器就是正确的连播顺序。
+  Map<String, List<MediaItem>> get seriesGroups {
+    final out = <String, List<MediaItem>>{};
+    for (final e in visible) {
+      final info = parseEpisode(e.title);
+      final key = (info != null && info.seriesName.isNotEmpty) ? info.seriesName : e.title;
+      (out[key] ??= []).add(e);
+    }
+    for (final list in out.values) {
+      list.sort((a, b) {
+        final ia = parseEpisode(a.title);
+        final ib = parseEpisode(b.title);
+        final sa = ia?.season ?? 0;
+        final sb = ib?.season ?? 0;
+        if (sa != sb) return sa.compareTo(sb);
+        final ea = ia?.episode ?? 0;
+        final eb = ib?.episode ?? 0;
+        if (ea != eb) return ea.compareTo(eb);
+        return a.title.compareTo(b.title);
+      });
+    }
+    return out;
+  }
+
+  /// 「继续观看」横滑用的数据。只留没看完、且真的看了一会儿的。
   List<MediaItem> get continueWatching {
     final list = _items
         .where((e) => e.hasProgress && !e.isFinished && e.progressMs > 30000)

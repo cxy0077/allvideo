@@ -1,6 +1,7 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import '../core/episode.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
 import '../state/library_state.dart';
@@ -104,6 +105,7 @@ class _LibraryContent extends StatefulWidget {
 
 class _LibraryContentState extends State<_LibraryContent> {
   bool _gridView = true;
+  bool _grouped = false;
 
   @override
   Widget build(BuildContext context) {
@@ -171,6 +173,16 @@ class _LibraryContentState extends State<_LibraryContent> {
                 const Spacer(),
                 IconButton(
                   visualDensity: VisualDensity.compact,
+                  tooltip: _grouped ? '平铺' : '按剧分组',
+                  iconSize: 18,
+                  icon: Icon(
+                    _grouped ? Icons.view_list_outlined : Icons.video_library_outlined,
+                    color: _grouped ? const Color(0xFF9C8FFF) : Colors.white38,
+                  ),
+                  onPressed: () => setState(() => _grouped = !_grouped),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
                   tooltip: _gridView ? '列表视图' : '网格视图',
                   iconSize: 18,
                   icon: Icon(_gridView ? Icons.view_list : Icons.grid_view, color: Colors.white38),
@@ -190,6 +202,9 @@ class _LibraryContentState extends State<_LibraryContent> {
               hint: '换个筛选条件或搜索词试试',
             ),
           )
+        else if (_grouped)
+          // 按剧分组：整组丢进播放器就是正确的连播顺序（组内已按季→集排序）
+          ..._seriesSlivers(state)
         else if (_gridView)
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
@@ -229,6 +244,40 @@ class _LibraryContentState extends State<_LibraryContent> {
     );
   }
 
+  List<Widget> _seriesSlivers(LibraryState state) {
+    final groups = state.seriesGroups;
+    // 最近看过的剧排前面，没看过的按剧名垫后
+    final keys = groups.keys.toList()
+      ..sort((a, b) {
+        int latest(List<MediaItem> l) => l.fold<int>(
+            0, (m, e) => e.lastPlayedAt != null && e.lastPlayedAt! > m ? e.lastPlayedAt! : m);
+        final la = latest(groups[a]!);
+        final lb = latest(groups[b]!);
+        if (la != lb) return lb.compareTo(la);
+        return a.compareTo(b);
+      });
+
+    return [
+      for (final k in keys) ...[
+        SliverToBoxAdapter(child: _SeriesHeader(name: k, items: groups[k]!)),
+        SliverList(
+          delegate: SliverChildBuilderDelegate(
+            childCount: groups[k]!.length,
+            (context, i) {
+              final items = groups[k]!;
+              return MediaRow(
+                item: items[i],
+                onTap: () => openPlayer(context, items, i),
+                onLongPress: () => showItemActions(context, items[i]),
+              );
+            },
+          ),
+        ),
+      ],
+      const SliverToBoxAdapter(child: SizedBox(height: 24)),
+    ];
+  }
+
   Future<void> _pickLocalFiles() async {
     final state = widget.state;
     final result = await FilePicker.platform.pickFiles(type: FileType.video, allowMultiple: true);
@@ -241,6 +290,49 @@ class _LibraryContentState extends State<_LibraryContent> {
     await state.reloadItems();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已加入 $n 个文件')));
+  }
+}
+
+class _SeriesHeader extends StatelessWidget {
+  const _SeriesHeader({required this.name, required this.items});
+
+  final String name;
+  final List<MediaItem> items;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 2),
+          Text(_subtitle(), style: const TextStyle(color: Colors.white38, fontSize: 11.5)),
+        ],
+      ),
+    );
+  }
+
+  String _subtitle() {
+    final eps = items.map((e) => parseEpisode(e.title)?.episode).whereType<int>().toList();
+    var s = eps.length == items.length && eps.isNotEmpty ? '共 ${eps.length} 集' : '共 ${items.length} 条';
+
+    final watched = items.where((e) => e.hasProgress && !e.isFinished).toList();
+    if (watched.isNotEmpty) {
+      watched.sort((a, b) => (a.lastPlayedAt ?? 0).compareTo(b.lastPlayedAt ?? 0));
+      final last = watched.last;
+      final ep = parseEpisode(last.title)?.episode;
+      s += ep != null ? ' · 看到第 $ep 集' : ' · 在看《${last.title}》';
+    } else if (items.every((e) => e.isFinished && e.hasProgress)) {
+      s += ' · 已看完';
+    }
+    return s;
   }
 }
 

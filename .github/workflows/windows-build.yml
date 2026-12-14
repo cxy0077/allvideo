@@ -1,0 +1,38 @@
+name: Windows 桌面版
+
+# 手动触发：Actions 页 → 本 workflow → Run workflow。
+# 不挂在 push 上，免得每次推代码都陪跑一遍 Windows 构建（约 10 分钟）。
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 构建 Windows 桌面版
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # 只生成 windows 平台工程。setup.sh 是 bash 脚本，windows runner 自带 Git Bash。
+      - name: 初始化工程
+        run: bash tool/setup.sh
+        env:
+          PLATFORMS: windows
+
+      - name: 构建
+        run: flutter build windows --release
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: allvideo-windows
+          path: build/windows/x64/runner/Release/**
+          if-no-files-found: error
+          retention-days: 30
