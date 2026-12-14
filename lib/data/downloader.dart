@@ -33,6 +33,10 @@ class DownloadTask {
   /// 注册进媒体库之后回调，让 UI 刷新（DownloadManager 自己不知道 LibraryState）
   Future<void> Function()? onRegistered;
 
+  /// 当前这次下载的流完成信号。cancel() 要靠它把悬在 await 上的 _run 唤醒，
+  /// 否则只 cancel 订阅不会触发 onDone，_run 永远悬着、漏掉 HttpClient
+  Completer<void>? _completer;
+
   double get ratio => total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
 
   StreamSubscription<List<int>>? _sub;
@@ -102,13 +106,26 @@ class DownloadManager extends ChangeNotifier {
 
     final dir = await _ensureDir();
     final id = stableItemId('download', url);
+    // 后缀必须带 url 的特征：id 形如 'downlo-<hash>'，取前 6 位永远是 'downlo'，
+    // 那样重启后的同名冲突避让就完全失效了
+    final hashPart = id.substring(id.indexOf('-') + 1);
     var dest = p.join(dir.path, _fileName(item));
-    // 重启后 tasks 是空的：磁盘上的同名文件可能属于另一个 url，存在就加 id 后缀
-    if (File(dest).existsSync() && !tasks.any((x) => x.destPath == dest)) {
-      dest = p.join(
-        dir.path,
-        '${p.basenameWithoutExtension(dest)}_${id.substring(0, 6)}${p.extension(dest)}',
-      );
+
+    // 同一条 url 重复下载：覆盖同一个文件，库里已有的行继续指向它、继续有效。
+    // 只有「磁盘上的同名文件属于别的 url」时才加后缀避让。
+    final existingRow = await repo.itemById(id);
+    final rowOwnsDest = existingRow != null && existingRow.mediaUrl == dest;
+    final taskOwnsDest = tasks.any((x) => x.destPath == dest && x.url == url);
+    if (!rowOwnsDest && !taskOwnsDest && File(dest).existsSync()) {
+      final base = p.basenameWithoutExtension(dest);
+      final ext = p.extension(dest);
+      var candidate = p.join(dir.path, '${base}_$hashPart$ext');
+      var n = 2;
+      while (File(candidate).existsSync()) {
+        candidate = p.join(dir.path, '${base}_$hashPart-$n$ext');
+        n++;
+      }
+      dest = candidate;
     }
     final t = DownloadTask(id: id, title: item.title, url: url, destPath: dest)
       ..onRegistered = onRegistered;
@@ -151,6 +168,7 @@ class DownloadManager extends ChangeNotifier {
       t._sink = sink;
 
       final completer = Completer<void>();
+      t._completer = completer;
       var lastNotify = DateTime.now();
       t._sub = res.listen(
         (chunk) {
@@ -175,10 +193,13 @@ class DownloadManager extends ChangeNotifier {
         cancelOnError: true,
       );
       await completer.future;
+      t._completer = null;
 
-      // 流结束了但任务已被取消：关 sink、删半成品，绝不注册进库
+      // 流结束了（或被 cancel 唤醒）但任务已不在下载态：关 sink、删半成品，绝不注册
       if (t.status != DownloadStatus.downloading) {
-        await sink.close();
+        try {
+          await sink.close();
+        } catch (_) {}
         t._sink = null;
         try {
           await File(t.destPath).delete();
@@ -190,29 +211,44 @@ class DownloadManager extends ChangeNotifier {
       await sink.close();
       t._sink = null;
 
+      // flush / close 是让出点，取消可能正好落在这里：再查一次，取消赢就不注册
+      if (t.status != DownloadStatus.downloading) {
+        try {
+          await File(t.destPath).delete();
+        } catch (_) {}
+        return;
+      }
+
       t.status = DownloadStatus.done;
       notifyListeners();
 
-      // 注册进媒体库，重启后依然能离线播
-      await repo.upsertItems([
-        MediaItem(
-          id: t.id,
-          title: item.title,
-          mediaUrl: t.destPath,
-          sourceId: null,
-          posterUrl: item.posterUrl,
-          groupTitle: '离线缓存',
-          addedAt: DateTime.now().millisecondsSinceEpoch,
-        ),
-      ]);
-      await t.onRegistered?.call();
-    } catch (e) {
-      await t._sink?.close().catchError((_) {});
-      t._sink = null;
+      // 注册失败不该连累已经下好的文件：单独 try，文件留着、用户可手动删
       try {
-        await File(t.destPath).delete();
-      } catch (_) {
-        // 半成品文件删不掉就算了，下次同名会覆盖
+        await repo.upsertItems([
+          MediaItem(
+            id: t.id,
+            title: item.title,
+            mediaUrl: t.destPath,
+            sourceId: null,
+            posterUrl: item.posterUrl,
+            groupTitle: '离线缓存',
+            addedAt: DateTime.now().millisecondsSinceEpoch,
+          ),
+        ]);
+        await t.onRegistered?.call();
+      } catch (_) {}
+    } catch (e) {
+      try {
+        await t._sink?.close();
+      } catch (_) {}
+      t._sink = null;
+      // 已经下完的文件不删（可能是注册环节抛的错），只删半成品
+      if (t.status != DownloadStatus.done) {
+        try {
+          await File(t.destPath).delete();
+        } catch (_) {
+          // 半成品文件删不掉就算了，下次同名会覆盖
+        }
       }
       if (t.status != DownloadStatus.canceled) {
         t.status = DownloadStatus.error;
@@ -230,19 +266,26 @@ class DownloadManager extends ChangeNotifier {
     if (t == null) return;
     t.status = DownloadStatus.canceled;
     await t._sub?.cancel();
-    await t._sink?.close().catchError((_) {});
     t._sub = null;
-    t._sink = null;
-    try {
-      await File(t.destPath).delete();
-    } catch (_) {}
+    // 唤醒悬在 completer 上的 _run，让它走「已取消」分支自己收尾（关 sink、删文件）。
+    // 只 cancel 订阅不会触发 onDone，不唤醒的话 _run 永远悬在 await 上、漏掉 HttpClient
+    final c = t._completer;
+    if (c != null && !c.isCompleted) c.complete();
     notifyListeners();
   }
 
   /// 删除已缓存的文件，并把库里那条也移除。
   /// 如果这条还在下载中，先真正取消掉，否则会留下一个「僵尸任务」继续写盘。
   Future<void> deleteCache(MediaItem item, Repository repo) async {
-    if (taskFor(item.mediaUrl) != null) await cancel(item.mediaUrl);
+    // 活动任务要按 url 和 destPath 两种口径匹配：缓存行的 mediaUrl 是本地路径，
+    // 而任务的 url 永远是 http(s)，只比 url 的话这个守卫永远不触发
+    for (final t in tasks
+        .where((t) =>
+            (t.destPath == item.mediaUrl || t.url == item.mediaUrl) &&
+            (t.status == DownloadStatus.queued || t.status == DownloadStatus.downloading))
+        .toList()) {
+      await cancel(t.url);
+    }
     try {
       await File(item.mediaUrl).delete();
     } catch (_) {}

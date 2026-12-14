@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../core/theme.dart';
+import '../widgets/media_card.dart';
 
 /// 内置浏览器：把任意网址以「它自己的样子」装进 App。
 ///
@@ -11,7 +14,11 @@ import '../core/theme.dart';
 /// （保住你在该站的登录态）、视频全屏、地址栏 + 前进/刷新/复制。
 /// 站点怎么呈现、放不放广告，由站点自己决定。
 class WebScreen extends StatefulWidget {
-  const WebScreen({super.key});
+  /// IndexedStack 会一直保活所有 tab。非当前 tab 时必须把返回键交还系统，
+  /// 否则在别的 tab 上按返回会被这里的网页历史劫持。
+  const WebScreen({super.key, this.isActive = true});
+
+  final bool isActive;
 
   @override
   State<WebScreen> createState() => _WebScreenState();
@@ -68,11 +75,16 @@ class _WebScreenState extends State<WebScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // webview_flutter 只有 Android / iOS / macOS 实现，Windows / Linux 上
+    // WebViewWidget 会直接抛 MissingPluginException，得给占位页
+    final supported = !Platform.isWindows && !Platform.isLinux;
+
     return PopScope(
-      // 系统返回键：先退网页历史，退无可退才离开 App
-      canPop: false,
+      // 系统返回键：先退网页历史，退无可退才离开 App。
+      // 只在当前 tab 生效，否则别的 tab 的返回键会被网页历史劫持
+      canPop: !widget.isActive,
       onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) return;
+        if (didPop || !widget.isActive) return;
         if (await _controller.canGoBack()) {
           await _controller.goBack();
         } else if (context.mounted) {
@@ -143,7 +155,13 @@ class _WebScreenState extends State<WebScreen> {
             ),
           ],
         ),
-        body: WebViewWidget(controller: _controller),
+        body: supported
+            ? WebViewWidget(controller: _controller)
+            : const EmptyState(
+                icon: Icons.public_off,
+                title: '此平台不支持内置浏览器',
+                hint: 'webview_flutter 只有 Android / iOS / macOS 实现。\n桌面端请直接用系统浏览器打开网址。',
+              ),
       ),
     );
   }

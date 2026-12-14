@@ -21,7 +21,7 @@ class AllVideoApp extends StatelessWidget {
   }
 }
 
-/// 底部三个 tab 的外壳。用 IndexedStack 保住各页的滚动位置和输入状态。
+/// 底部五个 tab 的外壳。用 IndexedStack 保住各页的滚动位置和输入状态。
 class ShellScreen extends StatefulWidget {
   const ShellScreen({super.key});
 
@@ -37,12 +37,13 @@ class _ShellScreenState extends State<ShellScreen> {
     return Scaffold(
       body: IndexedStack(
         index: _tab,
-        children: const [
-          HomeScreen(),
-          BrowseScreen(),
-          WebScreen(),
-          SourcesScreen(),
-          SettingsScreen(),
+        // 不是 const 列表：WebScreen 要拿当前 tab 索引来决定返回键归属
+        children: [
+          const HomeScreen(),
+          const BrowseScreen(),
+          WebScreen(isActive: _tab == 2),
+          const SourcesScreen(),
+          const SettingsScreen(),
         ],
       ),
       bottomNavigationBar: NavigationBar(
