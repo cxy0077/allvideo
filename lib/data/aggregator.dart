@@ -242,7 +242,7 @@ class Aggregator {
     return i >= 0 ? title.substring(i + 3) : null;
   }
 
-  static final _labelJunk = RegExp(r'[\s._\-·:：,，()（）\[\]【】\'""]+');
+  static final _labelJunk = RegExp(r'''[\s._\-·:：,，()（）\[\]【】'"“”]+''');
 
   static String _normLabel(String s) => s.toLowerCase().replaceAll(_labelJunk, '');
 }
