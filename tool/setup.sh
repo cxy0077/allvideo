@@ -145,13 +145,24 @@ gradle.beforeProject {
                 break
             }
         }
-        if (applied) return@afterEvaluate
+        if (!applied) {
+            ms.firstOrNull {
+                it.name == "compileSdkVersion" &&
+                    it.parameterTypes.size == 1 &&
+                    it.parameterTypes[0] == Int::class.javaPrimitiveType
+            }?.let { runCatching { it.invoke(androidExt, target) } }
+        }
 
-        ms.firstOrNull {
-            it.name == "compileSdkVersion" &&
-                it.parameterTypes.size == 1 &&
-                it.parameterTypes[0] == Int::class.javaPrimitiveType
-        }?.let { runCatching { it.invoke(androidExt, target) } }
+        // 关掉 release 的 lint vital：个人项目里它只贡献几分钟构建时间和偶发的
+        // lint 自身崩溃（webview_flutter_android 的生成代码在 JDK<21 上必崩）。
+        // 双保险：CI 已升 JDK 21，这里再把它关掉。
+        runCatching {
+            val lint = ms.firstOrNull { it.name == "getLint" && it.parameterTypes.isEmpty() }
+                ?.invoke(androidExt)
+            lint?.javaClass?.methods
+                ?.firstOrNull { it.name == "setCheckReleaseBuilds" && it.parameterTypes.size == 1 }
+                ?.invoke(lint, false)
+        }
     }
 }
 KTS
@@ -169,6 +180,8 @@ gradle.beforeProject { p ->
             if (current == null || current < 36) {
                 try { ext.compileSdk = 36 } catch (ignored) { ext.compileSdkVersion 36 }
             }
+            // 同 Kotlin DSL 分支：关掉 release 的 lint vital
+            try { ext.lint.checkReleaseBuilds = false } catch (ignored) { }
         }
     }
 }

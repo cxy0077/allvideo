@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   会装四样东西到 -Root 指定的目录（默认 D:\dev）：
-    1. Eclipse Temurin JDK 17        Android Gradle Plugin 要求 17+，系统自带的 Java 8 不够
+    1. Eclipse Temurin JDK 21        Android Gradle Plugin 要求 17+，系统自带的 Java 8 不够
     2. Android commandline-tools     不装 Android Studio，省 3GB
     3. platform-tools / platform-35 / build-tools
     4. Flutter SDK（当前 stable）
@@ -66,20 +66,20 @@ function Expand-Flat([string]$Zip, [string]$Target, [string]$InnerName) {
 Step "工作目录：$Root"
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
 
-$JdkDir   = Join-Path $Root 'jdk17'
+$JdkDir   = Join-Path $Root 'jdk21'
 $SdkRoot  = Join-Path $Root 'android-sdk'
 $CmdLine  = Join-Path $SdkRoot 'cmdline-tools\latest'
 $Flutter  = Join-Path $Root 'flutter'
 
-# ---------------------------------------------------------------- JDK 17
+# ---------------------------------------------------------------- JDK 21
 
 if (Test-Path (Join-Path $JdkDir 'bin\java.exe')) {
-  Step "JDK 17 已存在，跳过"
+  Step "JDK 21 已存在，跳过"
 } else {
-  Step "安装 Eclipse Temurin JDK 17"
-  $zip = Join-Path $env:TEMP "jdk17-$([guid]::NewGuid().ToString('N')).zip"
+  Step "安装 Eclipse Temurin JDK 21"
+  $zip = Join-Path $env:TEMP "jdk21-$([guid]::NewGuid().ToString('N')).zip"
   # Adoptium 的这个端点会 302 到最新 GA 版本，不用自己查版本号
-  Get-Zip 'https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse' $zip
+  Get-Zip 'https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jdk/hotspot/normal/eclipse' $zip
   Expand-Flat -Zip $zip -Target $JdkDir
   Ok "已装到 $JdkDir"
 }
