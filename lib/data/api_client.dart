@@ -16,11 +16,17 @@ class _Fetched {
   const _Fetched({
     required this.json,
     required this.raw,
+    required this.text,
     required this.statusCode,
     required this.truncated,
   });
   final Object? json;
+
+  /// 截断副本（最多 [ApiLog.maxBodyChars] 字符），只用于日志展示。
   final String raw;
+
+  /// 完整响应文本。任何要「解析内容」的调用方都必须用这个。
+  final String text;
   final int statusCode;
   final bool truncated;
 }
@@ -53,6 +59,7 @@ class ApiClient {
       return _Fetched(
         json: jsonDecode(_normalize(text)),
         raw: raw,
+        text: text,
         statusCode: res.statusCode,
         truncated: truncated,
       );
@@ -77,11 +84,13 @@ class ApiClient {
     return t;
   }
 
-  /// 取一份原始响应，用于「智能映射」喂给大模型或人工查看。失败返回 null。
+  /// 取完整响应文本，用于「智能映射」喂大模型、订阅导入等需要全文的场景。
+  /// 注意不能返回 [ApiLog] 用的截断副本 —— TVBox 配置动辄超过 20KB，
+  /// 截断的 JSON 解析必然失败。失败返回 null。
   static Future<String?> fetchRaw(String url) async {
     try {
       final f = await _fetch(url);
-      return f.raw;
+      return f.text;
     } catch (_) {
       return null;
     }

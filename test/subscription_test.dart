@@ -46,6 +46,77 @@ void main() {
     });
   });
 
+  group('Subscription.resolve', () {
+    test('urls 配置索引自动展开合并，跨配置去重', () async {
+      const index =
+          '{"urls":[{"name":"A","url":"https://s.test/a.json"},{"name":"B","url":"https://s.test/b.json"},{"name":"C","url":"https://s.test/c.json"}]}';
+      final p = await Subscription.resolve(index, (u) async {
+        if (u.endsWith('a.json')) {
+          return '{"sites":[{"name":"源A","type":1,"api":"https://a.test/vod/","searchable":1}]}';
+        }
+        if (u.endsWith('b.json')) {
+          return '{"sites":[{"name":"源B","type":1,"api":"https://b.test/vod/","searchable":1},'
+              '{"name":"源A重","type":1,"api":"https://a.test/vod/","searchable":1}]}';
+        }
+        return null; // c.json 拉取失败
+      });
+      expect(p.sites.length, 2);
+      expect(p.followed, 2);
+      // 跨配置重复 1 条 + 拉取失败 1 条
+      expect(p.skipped, 2);
+    });
+
+    test('非索引格式直接走 parse，不触发 fetch', () async {
+      const raw = '{"sites":[{"name":"A","type":1,"api":"https://a.test/vod/","searchable":1}]}';
+      final p = await Subscription.resolve(raw, (u) async => throw 'should not fetch');
+      expect(p.sites.length, 1);
+      expect(p.followed, 0);
+    });
+  });
+
+  group('Subscription lives 提取', () {
+    test('只收纯地址播放列表，跳过蜘蛛/本机/相对路径', () {
+      const raw = '''
+{"sites":[{"name":"A","type":1,"api":"https://a.test/vod/","searchable":1}],
+ "lives":[
+   {"name":"直播1","url":"https://l.test/tv.m3u"},
+   {"name":"蜘蛛","api":"csp_MQiTV","jar":"https://j.test/x.jar","url":"https://ignored.test/x.m3u"},
+   {"name":"本地","url":"http://127.0.0.1:9978/x.txt"},
+   {"name":"相对","type":3,"api":"csp_Feiyang","url":"tv.m3u"},
+   {"name":"直播2","url":"http://l2.test/a.txt","header":{"Referer":"https://r.test/"}}
+ ]}''';
+      final p = Subscription.parse(raw);
+      expect(p.sites.length, 1);
+      expect(p.lives.length, 2);
+      expect(p.lives[0].name, '直播1');
+      expect(p.lives[1].url, 'http://l2.test/a.txt');
+    });
+
+    test('只有 lives 没有 sites 的配置也能提取直播', () {
+      final p = Subscription.parse('{"lives":[{"name":"L","url":"https://l.test/tv.m3u"}]}');
+      expect(p.sites, isEmpty);
+      expect(p.lives.length, 1);
+    });
+
+    test('用户实贴的蜘蛛盒形态：29 个 type=3 全跳过、1 个 type=1 入选', () {
+      // clun.top/box.json 的骨架：绝大多数是 csp_ProxySpider / py 扩展
+      const raw = '''
+{"sites":[
+ {"key":"py_douban","name":"豆瓣","type":3,"api":"./py/douban.py","searchable":0},
+ {"key":"红果短剧","name":"红果","type":3,"api":"csp_ProxySpider","searchable":1},
+ {"key":"cctv","name":"CCTV","type":1,"api":"https://z.test/cctv.php"},
+ {"key":"youtube_jar","name":"油管","type":3,"api":"csp_Youtube","jar":"./jar/yt.jar"}
+],
+"lives":[{"name":"XingHuo","url":"https://json.test/XingHuo.txt","header":{"Referer":"https://r.test/"}}],
+"spider":"./jar/pro.jar"}''';
+      final p = Subscription.parse(raw);
+      expect(p.sites.length, 1);
+      expect(p.sites[0].name, 'CCTV');
+      expect(p.skipped, 3);
+      expect(p.lives.length, 1);
+    });
+  });
+
   group('parsePlays 苹果CMS 形态', () {
     test('单线路 第01集\$url#第02集\$url', () {
       final plays = SchemaSniffer.parsePlays(r'第01集$https://a/1.m3u8#第02集$https://a/2.m3u8');

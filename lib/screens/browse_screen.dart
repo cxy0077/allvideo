@@ -630,7 +630,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
             style: const TextStyle(color: Colors.white, fontSize: 13),
             decoration: const InputDecoration(
               hintText: '粘贴订阅地址（http…）或整段 JSON 配置',
-              helperText: '只导入 type=1 的 JSON 接口站点，单次最多 40 个',
+              helperText: '导入 type=1 的 JSON 点播源（最多 40 个）和纯地址直播列表（最多 5 个）',
               helperMaxLines: 2,
             ),
           ),
@@ -661,35 +661,67 @@ class _BrowseScreenState extends State<BrowseScreen> {
       messenger.hideCurrentSnackBar();
     }
 
-    final parsed = Subscription.parse(raw);
-    if (parsed.sites.isEmpty) {
-      messenger.showSnackBar(const SnackBar(
-        content: Text('没解析出可用的源：需要 TVBox 格式里 type=1 的 JSON 站点'),
-        duration: Duration(seconds: 5),
-      ));
+    final parsed = await Subscription.resolve(raw, ApiClient.fetchRaw);
+    if (!mounted) return;
+    messenger.hideCurrentSnackBar();
+    if (parsed.sites.isEmpty && parsed.lives.isEmpty) {
+      // 失败原因必须可分辨：不是 JSON（多半是网络拦截页/地址失效）、
+      // 有 sites 但全被跳过（蜘蛛盒）、还是压根不是站点配置。
+      final t = raw.trim();
+      final looksJson = t.startsWith('{') || t.startsWith('[');
+      final reason = looksJson
+          ? '内容拿到了，但解析不出可导入的条目：\n\n'
+              '${parsed.skipped > 0
+                  ? '· 有 ${parsed.skipped} 条被跳过（type≠1 的 HTML 爬虫 / jar 蜘蛛扩展、不可搜索、地址非法或重复）。如果一份配置几乎全是 type=3，那是 TVBox 专用的「蜘蛛盒」，它的源要靠 TVBox 运行时加载 jar/Python 扩展才能跑，本 App 用不了——请找 sites 里大量 type=1、api 以 /api.php/provide/vod/ 结尾的「采集盒」配置'
+                  : '· JSON 里没有 sites / lives 数组，可能不是 TVBox 配置'}'
+          : '拉回来的不是 JSON，开头内容如下（公司网络的拦截页 / 需要登录 / 地址失效时就是这样）：\n\n'
+              '${t.length > 200 ? '${t.substring(0, 200)}…' : t}';
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+          backgroundColor: kElevatedSurfaceColor,
+          title: const Text('没解析出可用的源'),
+          content: SingleChildScrollView(
+            child: SelectableText(reason,
+                style: const TextStyle(color: Colors.white70, fontSize: 13)),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.of(ctx).pop(), child: const Text('知道了')),
+          ],
+        ),
+      );
       return;
     }
 
-    // 同地址的源不重复导入
-    final existing = state.apiSources.map((s) => s.location).toSet();
+    // 同地址的源/列表不重复导入（点播查 api 地址，直播查播放列表地址）
+    final existing = state.sources.map((s) => s.location).toSet();
     final fresh = parsed.sites.where((s) => !existing.contains(s.baseUrl)).toList();
     final dup = parsed.sites.length - fresh.length;
-    if (fresh.isEmpty) {
-      messenger.showSnackBar(SnackBar(content: Text('解析出的 $dup 个源都已经在库里了')));
+    final freshLives = parsed.lives.where((l) => !existing.contains(l.url)).toList();
+    if (fresh.isEmpty && freshLives.isEmpty) {
+      messenger.showSnackBar(SnackBar(content: Text('解析出的条目（$dup 个）都已经在库里了')));
       return;
     }
 
+    final lines = <String>[
+      if (parsed.followed > 0) '这是配置索引，已自动展开 ${parsed.followed} 个子配置。',
+      '跳过 ${parsed.skipped} 条（非 JSON 接口 / 不可搜索 / 重复）。',
+      if (fresh.isNotEmpty) '点播源（${fresh.length} 个）：${fresh.take(5).map((s) => s.name).join('、')}',
+      if (dup > 0) '另有 $dup 个点播源已在库里，跳过。',
+      if (freshLives.isNotEmpty)
+        '直播列表（${freshLives.length} 个）：${freshLives.take(3).map((l) => l.name).join('、')}',
+      '导入后可在「源」页逐个删除。',
+    ];
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
         backgroundColor: kElevatedSurfaceColor,
-        title: Text('导入 ${fresh.length} 个源？'),
+        title: Text('导入 ${fresh.length + freshLives.length} 项？'),
         content: Text(
-          '跳过 ${parsed.skipped} 条（非 JSON 接口 / 不可搜索 / 重复）'
-          '${dup > 0 ? '，另有 $dup 个已存在' : ''}。\n\n'
-          '前几个：${fresh.take(5).map((s) => s.name).join('、')}\n\n'
-          '导入后可在源管理里逐个删除。',
+          lines.join('\n\n'),
           style: const TextStyle(color: Colors.white70, fontSize: 13),
         ),
         actions: [
@@ -700,13 +732,34 @@ class _BrowseScreenState extends State<BrowseScreen> {
     );
     if (confirm != true || !mounted) return;
 
-    final n = await state.addApiSources(fresh);
+    var n = 0;
+    if (fresh.isNotEmpty) n = await state.addApiSources(fresh);
+    // 直播列表走现成的 M3U 导入链路，拉取失败的单独计数、不连坐
+    var liveOk = 0;
+    var liveFail = 0;
+    for (final l in freshLives) {
+      final r = await state.importUrl(l.name, l.url);
+      if (r.ok) {
+        liveOk++;
+      } else {
+        liveFail++;
+      }
+    }
     if (!mounted) return;
     setState(() {
       _hits = const [];
       _failed = const [];
     });
-    messenger.showSnackBar(SnackBar(content: Text('已导入 $n 个源，现在可以直接聚合搜索')));
+    final parts = <String>[
+      if (n > 0) '$n 个点播源',
+      if (liveOk > 0) '$liveOk 个直播列表',
+    ];
+    messenger.showSnackBar(SnackBar(
+      content: Text(parts.isEmpty
+          ? '没有导入任何内容'
+          : '已导入 ${parts.join('、')}${liveFail > 0 ? '；$liveFail 个直播列表拉取失败' : ''}'),
+      duration: const Duration(seconds: 4),
+    ));
   }
 
   Future<void> _editSource(Source? existing) async {
