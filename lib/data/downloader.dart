@@ -112,16 +112,17 @@ class DownloadManager extends ChangeNotifier {
     var dest = p.join(dir.path, _fileName(item));
 
     // 同一条 url 重复下载：覆盖同一个文件，库里已有的行继续指向它、继续有效。
-    // 只有「磁盘上的同名文件属于别的 url」时才加后缀避让。
+    // 只有「目标路径已被别人占用」时才加后缀避让 —— 别人 = 磁盘上已存在的
+    // 异 url 文件，或内存里另一个 url 的任务（它可能还没 openWrite，磁盘上看不见）
     final existingRow = await repo.itemById(id);
     final rowOwnsDest = existingRow != null && existingRow.mediaUrl == dest;
-    final taskOwnsDest = tasks.any((x) => x.destPath == dest && x.url == url);
-    if (!rowOwnsDest && !taskOwnsDest && File(dest).existsSync()) {
+    final foreignTaken = File(dest).existsSync() || tasks.any((x) => x.destPath == dest && x.url != url);
+    if (!rowOwnsDest && foreignTaken) {
       final base = p.basenameWithoutExtension(dest);
       final ext = p.extension(dest);
       var candidate = p.join(dir.path, '${base}_$hashPart$ext');
       var n = 2;
-      while (File(candidate).existsSync()) {
+      while (File(candidate).existsSync() || tasks.any((x) => x.destPath == candidate)) {
         candidate = p.join(dir.path, '${base}_$hashPart-$n$ext');
         n++;
       }
@@ -140,9 +141,9 @@ class DownloadManager extends ChangeNotifier {
     var ext = p.extension(Uri.parse(item.mediaUrl).path);
     if (ext.isEmpty || ext.length > 5) ext = '.mp4';
     final base = clean.isEmpty ? 'video' : clean;
-    // 同名不同 url 时加 id 后缀，避免互相覆盖
-    final clash = tasks.any((t) => t.destPath.endsWith('$base$ext') && t.url != item.mediaUrl);
-    return clash ? '$base_${item.id.substring(0, 6)}$ext' : '$base$ext';
+    // 同名冲突的避让在 start() 里做（查磁盘 + 哈希后缀），这里只产出纯文件名。
+    // 注意别写 '$base_xxx' —— 下划线是合法标识符字符，会被并进插值标识符里
+    return '$base$ext';
   }
 
   Future<void> _run(DownloadTask t, MediaItem item, Repository repo) async {
