@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-import '../core/llm_defaults.dart';
 import '../core/theme.dart';
 import '../data/llm_mapper.dart';
 import '../screens/api_log_screen.dart';
@@ -149,13 +148,15 @@ class _SettingsBody extends StatelessWidget {
     final storedKey = (await state.repository.getSetting('llm_key') ?? '').trim();
     final storedModel = (await state.repository.getSetting('llm_model') ?? '').trim();
 
-    // 对话框里显示「当前生效值」：kv 填过用 kv，没填回落到编译内置值
-    // （lib/core/llm_defaults.dart）。这个对话框就是改 url / token / model 三者的入口。
-    final endpoint = TextEditingController(
-        text: storedEndpoint.isNotEmpty ? storedEndpoint : LlmDefaults.endpoint);
-    final key = TextEditingController(text: storedKey.isNotEmpty ? storedKey : LlmDefaults.apiKey);
-    final model = TextEditingController(text: storedModel.isNotEmpty ? storedModel : LlmDefaults.model);
+    // 对话框里显示「当前生效值」。endpoint 和 key 没有编译内置值 ——
+    // 凭证和内网域名不进源码、不进安装包（见 commit 记录里的泄露事故）。
+    final endpoint = TextEditingController(text: storedEndpoint);
+    final key = TextEditingController(text: storedKey);
+    // 模型名既不是凭证也不是内网信息，给个默认省得手敲
+    final model = TextEditingController(text: storedModel.isEmpty ? 'qwen3.8-max' : storedModel);
     var proto = LlmMapper.parseProtocol(await state.repository.getSetting('llm_protocol'));
+
+    if (!context.mounted) return;
 
     final ok = await showDialog<bool>(
       context: context,
@@ -197,7 +198,7 @@ class _SettingsBody extends StatelessWidget {
                 style: const TextStyle(color: Colors.white),
                 decoration: const InputDecoration(
                   hintText: 'API Key',
-                  helperText: '当前显示的是生效值（可能来自编译内置）。注意：清空保存会回落到内置值',
+                  helperText: '只存本机数据库，不进源码和安装包',
                   helperMaxLines: 2,
                 ),
               ),

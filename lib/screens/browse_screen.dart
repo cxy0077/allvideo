@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-import '../core/llm_defaults.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
 import '../data/api_client.dart';
@@ -294,64 +293,71 @@ class _BrowseScreenState extends State<BrowseScreen> {
   }
 
   /// 拿当前填的基础地址 + 搜索模板发一次样例请求，把响应喂给用户自备的大模型，
-  /// 让它给出字段路径建议并填进表单。只是建议 —— 保存前用户自己核对。
-  Future<void> _llmGuess(
+  /// 返回字段路径建议。**只取数、不写任何 controller** —— 写表单由调用方在
+  /// 确认对话框还活着的时候做，避免对着已 dispose 的 controller 写字。
+  Future<Map<String, String>?> _llmFetchGuess(
     TextEditingController base,
     TextEditingController search,
-    TextEditingController titlePath,
-    TextEditingController playsPath,
   ) async {
     final messenger = ScaffoldMessenger.of(context);
     final state = LibraryState.of(context, listen: false);
 
-    // kv 里填过的优先；没填就回落到编译内置值（lib/core/llm_defaults.dart）
-    final storedEndpoint = (await state.repository.getSetting('llm_endpoint') ?? '').trim();
-    final storedKey = (await state.repository.getSetting('llm_key') ?? '').trim();
-    final storedModel = (await state.repository.getSetting('llm_model') ?? '').trim();
-    final endpoint = storedEndpoint.isNotEmpty ? storedEndpoint : LlmDefaults.endpoint;
-    final apiKey = storedKey.isNotEmpty ? storedKey : LlmDefaults.apiKey;
-    final model = storedModel.isNotEmpty ? storedModel : LlmDefaults.model;
+    final endpoint = (await state.repository.getSetting('llm_endpoint') ?? '').trim();
+    final apiKey = (await state.repository.getSetting('llm_key') ?? '').trim();
+    final model = (await state.repository.getSetting('llm_model') ?? '').trim();
     final proto = LlmMapper.parseProtocol(await state.repository.getSetting('llm_protocol'));
+    if (!mounted) return null;
     if (endpoint.isEmpty || model.isEmpty) {
       messenger.showSnackBar(const SnackBar(content: Text('先去 设置 → 大模型映射 填接口地址和模型名')));
-      return;
+      return null;
+    }
+    if (apiKey.isEmpty) {
+      messenger.showSnackBar(const SnackBar(content: Text('先去 设置 → 大模型映射 填 API Key')));
+      return null;
     }
 
     final b = base.text.trim();
     final tpl = search.text.trim();
     if (b.isEmpty || !tpl.contains('{query}')) {
       messenger.showSnackBar(const SnackBar(content: Text('先填好基础地址和搜索模板（要含 {query}）')));
-      return;
+      return null;
     }
 
     final sample = await ApiClient.fetchRaw(ApiSourceConfig(searchTemplate: tpl).buildSearchUrl(b, 'test'));
-    if (!mounted) return;
+    if (!mounted) return null;
     if (sample == null) {
       messenger.showSnackBar(const SnackBar(content: Text('样例请求失败，检查基础地址和搜索模板')));
-      return;
+      return null;
     }
 
     messenger.showSnackBar(const SnackBar(content: Text('正在让大模型看样例响应…')));
-    final guess = await LlmMapper.suggest(
-      endpoint: endpoint,
-      apiKey: apiKey,
-      model: model,
-      sampleJson: sample.length > 6000 ? sample.substring(0, 6000) : sample,
-      protocol: proto,
-    );
-    if (!mounted) return;
+    // suggest 对非 200 / 连不上 / 响应不是 JSON 一律抛，这里必须兜住，
+    // 否则 401（key 错）、400（模型名错）、429 都会变成静默的死流程。
+    Map<String, String>? guess;
+    try {
+      guess = await LlmMapper.suggest(
+        endpoint: endpoint,
+        apiKey: apiKey,
+        model: model,
+        sampleJson: sample.length > 6000 ? sample.substring(0, 6000) : sample,
+        protocol: proto,
+      );
+    } catch (e) {
+      if (!mounted) return null;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(SnackBar(
+        content: Text('大模型请求失败：$e'),
+        duration: const Duration(seconds: 6),
+      ));
+      return null;
+    }
+    if (!mounted) return null;
     messenger.hideCurrentSnackBar();
 
     if (guess == null) {
       messenger.showSnackBar(const SnackBar(content: Text('大模型没给出可用映射，还是得手动填')));
-      return;
     }
-    if (guess['title'] != null) titlePath.text = guess['title']!;
-    if (guess['plays'] != null) playsPath.text = guess['plays']!;
-    messenger.showSnackBar(SnackBar(
-      content: Text('已填入 title=${guess['title'] ?? '－'} / plays=${guess['plays'] ?? '－'}，保存前自己核对'),
-      duration: const Duration(seconds: 5),
-    ));
+    return guess;
   }
 
   // ------------------------------------------------------------- 源管理
@@ -415,6 +421,9 @@ class _BrowseScreenState extends State<BrowseScreen> {
   Future<void> _editSource(Source? existing) async {
     final state = LibraryState.of(context, listen: false);
     final existingCfg = existing == null ? null : ApiSourceConfig.decode(existing.configJson);
+    // 「用大模型猜」是异步的，用户可能在它回来之前关掉对话框。
+    // 这个标志让异步回调在写 controller 之前能知道对话框还活着没有。
+    var controllersAlive = true;
 
     final name = TextEditingController(text: existing?.name ?? '');
     final base = TextEditingController(text: existing?.location ?? '');
@@ -488,7 +497,22 @@ class _BrowseScreenState extends State<BrowseScreen> {
                           visualDensity: VisualDensity.compact,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                         ),
-                        onPressed: () => _llmGuess(base, search, titlePath, playsPath),
+                        onPressed: () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          final guess = await _llmFetchGuess(base, search);
+                          // 对话框可能在这期间被关掉、controller 已 dispose，
+                          // 写之前必须确认还活着，否则抛 used-after-disposed
+                          if (guess == null || guess.isEmpty || !mounted || !controllersAlive) {
+                            return;
+                          }
+                          if (guess['title'] != null) titlePath.text = guess['title']!;
+                          if (guess['plays'] != null) playsPath.text = guess['plays']!;
+                          messenger.showSnackBar(SnackBar(
+                            content: Text(
+                                '已填入 title=${guess['title'] ?? '－'} / plays=${guess['plays'] ?? '－'}，保存前自己核对'),
+                            duration: const Duration(seconds: 5),
+                          ));
+                        },
                         icon: const Icon(Icons.auto_awesome, size: 15),
                         label: const Text('用大模型猜', style: TextStyle(fontSize: 12)),
                       ),
@@ -538,6 +562,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
     for (final c in [name, base, search, detail, titlePath, playsPath]) {
       c.dispose();
     }
+    controllersAlive = false;
 
     if (ok != true || !mounted) return;
 
