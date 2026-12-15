@@ -4,6 +4,7 @@ import '../core/llm_defaults.dart';
 import '../core/theme.dart';
 import '../data/llm_mapper.dart';
 import '../screens/api_log_screen.dart';
+import '../screens/sources_screen.dart';
 import '../state/library_state.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -53,6 +54,26 @@ class _SettingsBody extends StatelessWidget {
                   label: '${state.resumeThresholdSec}s',
                   onChanged: (v) => state.setResumeThreshold(v.round()),
                 ),
+              ),
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 20),
+        _SectionLabel('视频源'),
+        _Card(
+          children: [
+            // 6 tab 改版后「源」不再是底栏一级 tab,管理入口收进「我的」;
+            // API 源的增删改在「分类」tab 右上角 tune 按钮里也有一份(搜索场景就近管理)。
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              leading: const Icon(Icons.source_outlined, color: Colors.white54),
+              title: const Text('源管理', style: _titleStyle),
+              subtitle: const Text('M3U 播放列表 / 本地文件夹 / API 源的导入、刷新与删除',
+                  style: _subtitleStyle),
+              trailing: const Icon(Icons.chevron_right, color: Colors.white24),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const SourcesScreen()),
               ),
             ),
           ],

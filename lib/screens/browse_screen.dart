@@ -1,28 +1,65 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import '../core/episode.dart';
 import '../core/llm_defaults.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
 import '../data/aggregator.dart';
 import '../data/api_client.dart';
+import '../data/cms.dart';
 import '../data/llm_mapper.dart';
+import '../data/quality.dart';
 import '../data/subscription.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
 import '../widgets/media_card.dart';
 
-/// 「浏览」页：下拉框切换自定义 API 源 -> 搜索 -> 结果网格 -> 点开播放。
+/// 「分类」页（底栏第 2 个 tab）：顶部分类切换 + 搜索 / CMS 分类浏览双视图。
 ///
-/// ≥2 个源时默认进入「聚合 · 全部源」模式：一次搜索并行打所有源，
-/// 结果按剧名归组（[Aggregator]），一张卡片 = 一部剧，点开可挑线路（源）。
+/// - 搜索视图：聚合搜索所有源（增量渲染），结果按剧分组成可展开 section，
+///   展开 = 跨源选集并集（每集标 N 源命中）。行点击默认先并行探测各候选的
+///   HLS 清晰度再播最清晰的一路；长按手选源。空闲时显示搜索记录 chips。
+/// - 分类视图：对 CMS（苹果采集）源拉 `ac=videolist` 全站流，客户端按
+///   `type_id_1` 过滤出 电影/电视剧/综艺/动漫，`h=24` 做今日热播；
+///   多源并行 + 滚动到底自动分页。
 ///
-/// 接口长什么样由 [SchemaSniffer] 现场猜，这里不内置任何站点 schema。
+/// ≥2 个源时默认进入「聚合 · 全部源」模式。搜索接口长什么样由 [SchemaSniffer]
+/// 现场猜，本页不内置任何站点 schema；CMS 协议事实与红线见 data/cms.dart 注释。
 class BrowseScreen extends StatefulWidget {
   const BrowseScreen({super.key});
 
   @override
   State<BrowseScreen> createState() => _BrowseScreenState();
+}
+
+/// 顶部视图切换。search = 搜索视图；todayHot 走 CMS `h=24` 时间窗口；
+/// 其余四个对应 CMS 父分类（type_id_1），见 [_BrowseModeX.typeId1]。
+enum _BrowseMode { search, todayHot, movie, tv, variety, anime }
+
+extension _BrowseModeX on _BrowseMode {
+  /// tab 文案：四个分类 tab 直接取 CMS 数据层的分类表，
+  /// 与 [typeId1] 的映射同源，避免文案和过滤口径漂移。
+  String get label => switch (this) {
+        _BrowseMode.search => '搜索',
+        _BrowseMode.todayHot => '今日热播',
+        _BrowseMode.movie => Cms.categoryName[Cms.catMovie]!,
+        _BrowseMode.tv => Cms.categoryName[Cms.catTv]!,
+        _BrowseMode.variety => Cms.categoryName[Cms.catVariety]!,
+        _BrowseMode.anime => Cms.categoryName[Cms.catAnime]!,
+      };
+
+  /// 对应的 `type_id_1` 父分类 id。搜索没有分类；今日热播跨分类（不过滤），
+  /// 都为 null。
+  int? get typeId1 => switch (this) {
+        _BrowseMode.movie => Cms.catMovie,
+        _BrowseMode.tv => Cms.catTv,
+        _BrowseMode.variety => Cms.catVariety,
+        _BrowseMode.anime => Cms.catAnime,
+        _BrowseMode.search || _BrowseMode.todayHot => null,
+      };
 }
 
 class _BrowseScreenState extends State<BrowseScreen> {
@@ -31,13 +68,65 @@ class _BrowseScreenState extends State<BrowseScreen> {
 
   final TextEditingController _query = TextEditingController();
   String? _sourceId;
+
+  // ------------------------------------------------------------- 搜索视图
   List<SeriesHit> _hits = const [];
   List<String> _failed = const [];
   int _done = 0;
   int _total = 0;
   bool _searching = false;
   String? _error;
+
+  /// 「正在打开」的全局标记，防重入。搜索结果里的行级 key = '${hit.key}:$行号'，
+  /// 分类卡片沿用 SourcedMedia.openKey。
   String? _openingId;
+
+  /// 搜索记录（kv JSON，上限 20；去重置顶逻辑在 Repository/core 层）。
+  List<String> _history = const [];
+
+  /// 已展开的剧分组（按 hit.key）。
+  final Set<String> _expanded = {};
+
+  /// hit.key -> 跨源选集并集。首次展开懒加载详情后算一次缓存，
+  /// 电影判定（单行且无集数）也读它。
+  final Map<String, List<EpisodeRow>> _rowsCache = {};
+
+  /// 正在补拉详情的分组（section 体内显示小转圈）。
+  final Set<String> _loadingSections = {};
+
+  // ------------------------------------------------------------- 分类视图
+  _BrowseMode _mode = _BrowseMode.search;
+  List<SeriesHit> _catHits = const [];
+  List<String> _catFailed = const [];
+
+  /// 当前分类已拉到的原始条目（跨页累积，重排/重归组都基于它）。
+  /// [CmsItem] 不带源归属，用 [_catSourceOf]（identity 语义，CmsItem 未重写 ==）记源。
+  final List<CmsItem> _catItems = [];
+  final Map<CmsItem, Source> _catSourceOf = {};
+
+  /// 已翻到底（!hasMore）的源 id。
+  final Set<String> _catNoMore = {};
+  int _catPage = 0;
+  bool _catLoading = false;
+  bool _catDone = false;
+  int _catEmptyRounds = 0;
+
+  /// 世代标记：切分类 / 切源后自增，让还在飞的旧请求回来后直接作废，
+  /// 否则旧分类的数据会串进新列表。
+  int _catGen = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    // 搜索历史存在 sqlite kv 里，initState 拿不到（异步），首帧后读一次。
+    // 这张页是 IndexedStack 常驻页，只需要这一次。
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final h = await LibraryState.of(context, listen: false).repository.searchHistory();
+      if (!mounted) return;
+      setState(() => _history = h);
+    });
+  }
 
   @override
   void dispose() {
@@ -48,12 +137,14 @@ class _BrowseScreenState extends State<BrowseScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // 网页 tab「找资源」入口：消费外部注入的搜索词，强制聚合模式并发起搜索。
-    // IndexedStack 保活了本页，切 tab 前这里就已经收到通知开始搜了。
+    // 网页 tab「找资源」/ 首页热榜入口：消费外部注入的搜索词，切回搜索视图、
+    // 强制聚合模式并发起搜索。IndexedStack 保活了本页，
+    // 切 tab 前这里就已经收到通知开始搜了。
     final q = LibraryState.of(context).consumePendingBrowseQuery();
     if (q != null && q.trim().isNotEmpty) {
       _query.text = q.trim();
       _sourceId = _kAll;
+      _mode = _BrowseMode.search;
       _search();
     }
   }
@@ -93,17 +184,24 @@ class _BrowseScreenState extends State<BrowseScreen> {
     if (targets.isEmpty) return;
 
     FocusScope.of(context).unfocus();
+
+    // 搜索真正发起了才记历史（空词 / 无源前面已 return）。写入不 await，
+    // 不拖慢搜索发起；落库后把最新列表刷回 UI（去重置顶在 Repository 层）。
+    final repo = LibraryState.of(context, listen: false).repository;
+    unawaited(repo.pushSearchHistory(q).then((_) async {
+      final h = await repo.searchHistory();
+      if (mounted) setState(() => _history = h);
+    }));
+
     // 累积器放在闭包外，onSourceDone 每源返回就合并一次（增量渲染，
     // 慢源不拖住快源的结果展示）。
     final found = <SourcedMedia>[];
     final failed = <String>[];
     setState(() {
       _searching = true;
-      _error = null;
-      _hits = const [];
-      _failed = const [];
       _done = 0;
       _total = targets.length;
+      _clearSearchResults();
     });
 
     await Aggregator.searchAll(targets, q, onSourceDone: (o) {
@@ -132,9 +230,202 @@ class _BrowseScreenState extends State<BrowseScreen> {
     });
   }
 
-  Future<void> _open(SourcedMedia sm) async {
+  /// 清空搜索结果及展开/选集缓存。缓存必须跟着清：hit.key 是剧名归一键，
+  /// 新一轮搜索的同名剧会命中上一轮的旧选集行（条目对象都换了）。
+  void _clearSearchResults() {
+    _hits = const [];
+    _failed = const [];
+    _error = null;
+    _expanded.clear();
+    _rowsCache.clear();
+    _loadingSections.clear();
+  }
+
+  // ------------------------------------------------------------- 搜索记录
+
+  Future<void> _removeHistory(String q) async {
+    final repo = LibraryState.of(context, listen: false).repository;
+    await repo.removeSearchHistory(q);
+    if (!mounted) return;
+    setState(() => _history = _history.where((e) => e != q).toList());
+  }
+
+  Future<void> _clearHistory() async {
+    final repo = LibraryState.of(context, listen: false).repository;
+    await repo.clearSearchHistory();
+    if (!mounted) return;
+    setState(() => _history = const []);
+  }
+
+  // ------------------------------------------------- 搜索结果：分组展开/选集
+
+  /// 电影判定：跨源并集只有一行、且解析不出集数（'正片'、'HD国语' 这类）。
+  /// 电影点头部不展开，直接走「最清晰」播放流程。
+  static bool _isMovieRows(List<EpisodeRow> rows) =>
+      rows.length == 1 && rows.first.epNum == null;
+
+  Future<void> _toggleSection(SeriesHit hit) async {
+    final rows = _rowsCache[hit.key];
+    if (rows != null) {
+      if (_isMovieRows(rows)) {
+        await _playBestRow('${hit.key}:0', rows.first);
+        return;
+      }
+      setState(() {
+        if (!_expanded.remove(hit.key)) _expanded.add(hit.key);
+      });
+      return;
+    }
+    // 首次点击：懒加载详情 -> 算并集 -> 自动展开（点击本身就是想看选集）；
+    // 加载期间重复点击直接忽略。
+    if (_loadingSections.contains(hit.key)) return;
+    await _loadSection(hit);
+  }
+
+  /// 首次展开的懒加载：只给「搜索结果没带播放地址」的条目补拉详情。
+  /// 并行拉、每条包 10s 超时（ApiClient 内部只有 15s 连接超时，慢响应体
+  /// 不在其管辖），单条失败不连坐 —— 保留原条目继续，并集只是少它那几集。
+  Future<void> _loadSection(SeriesHit hit) async {
+    setState(() => _loadingSections.add(hit.key));
+    final tasks = <Future<void>>[];
+    for (var i = 0; i < hit.entries.length; i++) {
+      final entry = hit.entries[i];
+      if (entry.media.hasPlays) continue;
+      final src = entry.source;
+      tasks.add(() async {
+        try {
+          final m = await ApiClient.detail(
+            ApiSourceConfig.decode(src.configJson),
+            src.location,
+            entry.media,
+            sourceName: src.name,
+          ).timeout(const Duration(seconds: 10), onTimeout: () => entry.media);
+          hit.entries[i] = SourcedMedia(source: src, media: m);
+        } catch (_) {
+          // 超时之外的意外异常也兜住：保留原条目（没 plays，不产出行）
+        }
+      }());
+    }
+    await Future.wait(tasks);
+    if (!mounted) return;
+    // episodeUnion 是纯本地计算（前提：plays 已拉齐），绝不发网络
+    final rows = Aggregator.episodeUnion(hit);
+    setState(() {
+      _rowsCache[hit.key] = rows;
+      _loadingSections.remove(hit.key);
+      if (!_isMovieRows(rows)) _expanded.add(hit.key);
+    });
+    if (_isMovieRows(rows)) {
+      await _playBestRow('${hit.key}:0', rows.first);
+    }
+  }
+
+  /// 行点击 = 默认播最清晰。为什么要先探测：产品要求「默认播最清晰」，
+  /// 而各源 m3u8 的档位只有拉一次主播放列表才知道。rankByProbedQuality
+  /// 并行探测（最多 4 路、每路 8s），探测失败不连坐、绝不抛，
+  /// 最坏退化成原顺序（源配置顺序）播第一条。
+  Future<void> _playBestRow(String rowKey, EpisodeRow row) async {
+    if (_openingId != null) return; // 防重入：同一时刻只允许一个「打开」流程
+    setState(() => _openingId = rowKey);
+    final ranked = await rankByProbedQuality<EpisodeCandidate>(row.candidates, (c) => c.url);
+    if (!mounted) return;
+    await _playCandidate(ranked.first);
+    if (mounted) setState(() => _openingId = null);
+  }
+
+  /// 行长按 = 手选源。弹层只列 源名 + 该源里的选集名：清晰度探测只发生在
+  /// 默认播放流程内部（rankByProbedQuality 不回吐探测数据），
+  /// 这里没有可展示的探测结果，按约定标「清晰度未知」。
+  Future<void> _pickCandidate(String rowKey, EpisodeRow row) async {
+    if (_openingId != null) return;
+    final picked = await showModalBottomSheet<EpisodeCandidate>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.55,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+                child: Text(
+                  row.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: Text(
+                  '${row.candidates.length} 个源有这一集，挑一条线路',
+                  style: const TextStyle(color: Colors.white38, fontSize: 12),
+                ),
+              ),
+              Expanded(
+                child: ListView(
+                  children: [
+                    for (final c in row.candidates)
+                      ListTile(
+                        leading: const Icon(Icons.cloud_outlined, color: Colors.white54, size: 20),
+                        title: Text(c.entry.source.name,
+                            style: const TextStyle(color: Colors.white, fontSize: 14)),
+                        subtitle: Text(
+                          '${c.label} · 清晰度未知',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white38, fontSize: 11),
+                        ),
+                        onTap: () => Navigator.of(ctx).pop(c),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _openingId = rowKey);
+    await _playCandidate(picked);
+    if (mounted) setState(() => _openingId = null);
+  }
+
+  Future<void> _playCandidate(EpisodeCandidate cand) async {
+    if (!cand.entry.media.hasPlays) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('没拿到播放地址。这个源需要详情接口：去源配置里填「详情模板」。'),
+        duration: Duration(seconds: 5),
+      ));
+      return;
+    }
+    await _playFromMedia(cand.entry, cand.playIndex);
+  }
+
+  /// 公共尾段：plays 展开成 MediaItem -> 落库 -> 刷库 -> 进播放页。
+  /// 只有点开才 upsert（id 按 url 稳定，重复打开不会翻倍），
+  /// 搜索结果本身不落库 —— 否则聚合搜索会把库灌满。
+  Future<void> _playFromMedia(SourcedMedia sm, int playIndex) async {
     final src = sm.source;
     final state = LibraryState.of(context, listen: false);
+    final items = sm.media.toPlayerItems(
+      sourceKey: 'api:${src.id}',
+      sourceName: src.name,
+      sourceId: src.id,
+    );
+    if (items.isEmpty) return; // 调用方已保证 hasPlays，纯兜底
+    // 不用 num.clamp：显式钳位，保证静态类型就是 int
+    final index = playIndex < 0 ? 0 : (playIndex >= items.length ? items.length - 1 : playIndex);
+    await state.repository.upsertItems(items);
+    await state.reloadItems();
+    if (!mounted) return;
+    await openPlayer(context, items, index);
+  }
+
+  Future<void> _open(SourcedMedia sm) async {
+    final src = sm.source;
     final messenger = ScaffoldMessenger.of(context);
 
     setState(() => _openingId = sm.openKey);
@@ -145,7 +436,8 @@ class _BrowseScreenState extends State<BrowseScreen> {
         src.location,
         media,
         sourceName: src.name,
-      );
+        // detail 内部只有 15s 连接超时，慢站响应体会把转圈拖死，显式封顶
+      ).timeout(const Duration(seconds: 10), onTimeout: () => media);
     }
     if (!mounted) return;
     setState(() => _openingId = null);
@@ -158,17 +450,83 @@ class _BrowseScreenState extends State<BrowseScreen> {
       return;
     }
 
-    final items = media.toPlayerItems(
-      sourceKey: 'api:${src.id}',
-      sourceName: src.name,
-      sourceId: src.id,
+    final resolved = SourcedMedia(source: src, media: media);
+    if (media.plays.length <= 1) {
+      // 单集（或只解析出一条地址）：选集没有意义，直接播
+      await _playFromMedia(resolved, 0);
+      return;
+    }
+    final idx = await _pickPlayIndex(media);
+    if (idx == null || !mounted) return;
+    await _playFromMedia(resolved, idx);
+  }
+
+  /// 选集 chip 墙底部弹层（样式对齐播放页的选集弹层）。
+  /// 返回选中的集下标；直接关掉返回 null。
+  Future<int?> _pickPlayIndex(UnifiedMedia media) {
+    return showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.6,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+                child: Text(
+                  media.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: Text(
+                  '共 ${media.plays.length} 集，挑一集',
+                  style: const TextStyle(color: Colors.white38, fontSize: 12),
+                ),
+              ),
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (var i = 0; i < media.plays.length; i++)
+                        ChoiceChip(
+                          selected: false,
+                          showCheckmark: false,
+                          label: Text(
+                            _truncLabel(media.plays[i].label),
+                            style: const TextStyle(fontSize: 12, color: Colors.white70),
+                          ),
+                          backgroundColor: kElevatedSurfaceColor,
+                          side: BorderSide.none,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          onSelected: (_) => Navigator.of(ctx).pop(i),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
     );
-    // 落库一次，播放进度和收藏才能记住（id 按 url 稳定，重复打开不会翻倍）。
-    // 注意：搜索结果本身不落库，只有点开才 upsert —— 否则聚合搜索会把库灌满。
-    await state.repository.upsertItems(items);
-    await state.reloadItems();
-    if (!mounted) return;
-    await openPlayer(context, items, 0);
+  }
+
+  /// 选集 label 截断：CMS 的集名可能很长（'第01集高清国语版'），
+  /// chip 放不下就截到 8 个字符。
+  static String _truncLabel(String s) {
+    final t = s.trim();
+    if (t.isEmpty) return '播放';
+    return t.length > 8 ? '${t.substring(0, 8)}…' : t;
   }
 
   /// 多源卡片点开后的「选线路」弹层：每行 = 源名 + 该源里的条目标题。
@@ -229,6 +587,171 @@ class _BrowseScreenState extends State<BrowseScreen> {
     await _open(picked);
   }
 
+  // ------------------------------------------------------------- 分类视图
+
+  /// 分类视图的目标源：当前下拉选中范围里的 CMS 采集源。
+  /// 聚合模式最多取前 6 个：CMS 全站流一页就返回几百条，源越多流量和
+  /// 解析耗时线性上涨，6 个源足够铺满一屏（防请求风暴）。
+  /// listen:false —— 这个方法也会在事件回调（非 build）里被调用。
+  List<Source> _catSources() {
+    final sources = LibraryState.of(context, listen: false).apiSources;
+    if (sources.isEmpty) return const [];
+    // 与 _resolvedSourceId 同语义：显式选中某个真实源才缩小范围，
+    // 其余（聚合哨兵 / 未选过 / 源已被删）都按全部源处理。
+    final sel = _sourceId;
+    final single = sel != null && sel != _kAll && sources.any((s) => s.id == sel);
+    final pool = single ? sources.where((s) => s.id == sel).toList() : sources;
+    return pool.where(Cms.isCmsSource).take(6).toList();
+  }
+
+  /// 清空分类视图全部状态（切分类 / 切源 / 源列表变动时调用）。
+  /// [_catGen] 自增让还在飞的旧请求回来后作废。
+  void _resetCat() {
+    _catGen++;
+    _catItems.clear();
+    _catSourceOf.clear();
+    _catNoMore.clear();
+    _catHits = const [];
+    _catFailed = const [];
+    _catPage = 0;
+    _catLoading = false;
+    _catDone = false;
+    _catEmptyRounds = 0;
+  }
+
+  void _switchMode(_BrowseMode m) {
+    if (m == _mode) return;
+    setState(() {
+      _mode = m;
+      if (m != _BrowseMode.search) _resetCat();
+    });
+    // 切到分类立刻拉第一页，不需要用户再点任何按钮
+    if (m != _BrowseMode.search) _loadCatPage(1);
+  }
+
+  /// 没有 CMS 源时的退路：把分类名当关键词走搜索通道
+  /// （搜索模板几乎所有源都配了，采集接口则未必）。
+  void _searchByKeyword(String kw) {
+    _query.text = kw;
+    setState(() => _mode = _BrowseMode.search);
+    _search();
+  }
+
+  void _loadMoreCat() {
+    if (_catLoading || _catDone) return;
+    _loadCatPage(_catPage + 1);
+  }
+
+  /// 拉分类视图的一页：每个未翻完的 CMS 源并行取第 [pg] 页，合并后重归组。
+  Future<void> _loadCatPage(int pg) async {
+    if (_catLoading) return;
+    final sources = _catSources();
+    // 没有 CMS 源：不发请求，EmptyState 负责引导
+    if (sources.isEmpty) return;
+    final active = sources.where((s) => !_catNoMore.contains(s.id)).toList();
+    if (active.isEmpty) {
+      setState(() {
+        _catLoading = false;
+        _catDone = true;
+      });
+      return;
+    }
+
+    final gen = _catGen;
+    final hot = _mode == _BrowseMode.todayHot;
+    final typeId1 = _mode.typeId1;
+    setState(() => _catLoading = true);
+
+    // 多源并行、各自包 12s 整体超时：Cms.fetch 内部走 ApiClient.fetchRaw，
+    // 只有 15s「连接」超时，慢站的响应体不在它管辖内 —— 对齐
+    // Aggregator.searchTimeout 的做法。单源失败（超时 / 解析不出返回 null）
+    // 只记横幅、不连坐。
+    final results = await Future.wait([
+      for (final s in active)
+        () async {
+          CmsPage? page;
+          try {
+            // 今日热播用 h=24（最近 24 小时窗口）；分类页拉全站最近更新流。
+            // 【为什么不用 t=1..4 查父分类】t= 是精确匹配且不含子分类，
+            // 内容全挂在各站自编的子分类 id 上，查父分类几乎必空。
+            page = await Cms.fetch(s, h: hot ? 24 : null, pg: pg)
+                .timeout(const Duration(seconds: 12));
+          } catch (_) {
+            page = null; // TimeoutException 等一律当该源本轮失败
+          }
+          return MapEntry(s, page);
+        }(),
+    ]);
+    if (!mounted || gen != _catGen) return; // 期间切了分类/源：本轮作废
+
+    final failed = <String>[];
+    var added = 0; // 过滤后真正并入的条数
+    var rawCount = 0; // 各源返回的原始条数（判断「空轮」用它，见下）
+    for (final e in results) {
+      final s = e.key;
+      final page = e.value;
+      if (page == null) {
+        failed.add(s.name);
+        continue;
+      }
+      if (!page.hasMore) _catNoMore.add(s.id);
+      rawCount += page.list.length;
+      // 全站流在客户端按 type_id_1 过滤（四站一致的唯一可靠分类口径）；
+      // 今日热播跨分类，不过滤。
+      final items = typeId1 == null ? page.list : Cms.filterByCategory(page.list, typeId1);
+      for (final it in items) {
+        _catItems.add(it);
+        _catSourceOf[it] = s;
+        added++;
+      }
+    }
+
+    setState(() {
+      _catPage = pg;
+      _catLoading = false;
+      _catFailed = failed;
+      // 「空轮」按原始返回数判断而不是过滤后：分类页拉的是全站流，
+      // 连续两页恰好都没有本分类的内容很正常，源并没翻完，不该提前停。
+      if (rawCount == 0) {
+        _catEmptyRounds++;
+        // 连续 2 轮全空：没翻完的源也拿不出东西了，停止翻页防死循环
+        if (_catEmptyRounds >= 2) _catDone = true;
+      } else {
+        _catEmptyRounds = 0;
+      }
+      // 所有源都 !hasMore 也算到底
+      if (sources.every((s) => _catNoMore.contains(s.id))) _catDone = true;
+      _rebuildCatHits();
+    });
+  }
+
+  /// 合并的原始条目 -> SourcedMedia -> 按剧归组 -> 恢复流内顺序。
+  /// 纯计算不发网络，只在 setState 闭包里调用。
+  void _rebuildCatHits() {
+    final items = List<CmsItem>.of(_catItems);
+    // 今日热播：服务端不支持任何排序参数（没有 orderby，传了也被忽略），
+    // 只能客户端按 max(hits_day, hits) 降序；整批全 0（部分站不做点击统计）
+    // 时 sortByHot 内部退化成 vod_time 倒序 = 最近更新 —— CMS 数据层既定策略。
+    // 其它分类不排，保持接口默认的 vod_time 倒序。
+    if (_mode == _BrowseMode.todayHot) Cms.sortByHot(items);
+
+    final sourced = <SourcedMedia>[];
+    final firstSeen = <String, int>{};
+    for (var i = 0; i < items.length; i++) {
+      final src = _catSourceOf[items[i]];
+      if (src == null) continue;
+      final sm = Cms.toSourcedMedia(items[i], src);
+      sourced.add(sm);
+      firstSeen.putIfAbsent(normalizeSeriesKey(sm.media.title), () => i);
+    }
+    final hits = Aggregator.groupBySeries(sourced);
+    // groupBySeries 内部按「源数多在前」排序，会覆盖上面的热度/时间流顺序；
+    // 按组在流中首次出现的位置重排，让热播榜真的按热度、分类页按更新序展示。
+    final n = sourced.length;
+    hits.sort((a, b) => (firstSeen[a.key] ?? n).compareTo(firstSeen[b.key] ?? n));
+    _catHits = hits;
+  }
+
   @override
   Widget build(BuildContext context) {
     final sources = _apiSources;
@@ -239,7 +762,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
     return Scaffold(
       appBar: AppBar(
         title: sources.isEmpty
-            ? const Text('浏览')
+            ? const Text('分类')
             : DropdownButtonHideUnderline(
                 child: DropdownButton<String>(
                   value: selected,
@@ -255,12 +778,15 @@ class _BrowseScreenState extends State<BrowseScreen> {
                     for (final s in sources)
                       DropdownMenuItem(value: s.id, child: Text(s.name, overflow: TextOverflow.ellipsis)),
                   ],
-                  onChanged: (v) => setState(() {
-                    _sourceId = v;
-                    _hits = const [];
-                    _failed = const [];
-                    _error = null;
-                  }),
+                  onChanged: (v) {
+                    setState(() {
+                      _sourceId = v;
+                      _clearSearchResults();
+                      // 分类视图的数据管道完全由当前源集合决定：旧数据作废
+                      _resetCat();
+                    });
+                    if (_mode != _BrowseMode.search) _loadCatPage(1);
+                  },
                 ),
               ),
         actions: [
@@ -273,52 +799,84 @@ class _BrowseScreenState extends State<BrowseScreen> {
       ),
       body: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-            child: TextField(
-              controller: _query,
-              textInputAction: TextInputAction.search,
-              onSubmitted: (_) => _search(),
-              style: const TextStyle(color: Colors.white),
-              decoration: InputDecoration(
-                hintText: selected == null ? '先添加一个 API 源' : '搜索…',
-                prefixIcon: const Icon(Icons.search, color: Colors.white38),
-                suffixIcon: _searching
-                    ? const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white38),
+          _ModeBar(current: _mode, onSelected: _switchMode),
+          if (_mode == _BrowseMode.search)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+              child: TextField(
+                controller: _query,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (_) => _search(),
+                style: const TextStyle(color: Colors.white),
+                decoration: InputDecoration(
+                  hintText: selected == null ? '先添加一个 API 源' : '搜索…',
+                  prefixIcon: const Icon(Icons.search, color: Colors.white38),
+                  suffixIcon: _searching
+                      ? const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white38),
+                          ),
+                        )
+                      : IconButton(
+                          icon: const Icon(Icons.arrow_forward, color: Colors.white54),
+                          onPressed: _search,
                         ),
-                      )
-                    : IconButton(
-                        icon: const Icon(Icons.arrow_forward, color: Colors.white54),
-                        onPressed: _search,
-                      ),
+                ),
               ),
             ),
+          Expanded(
+            child: _mode == _BrowseMode.search
+                ? _searchBody(selected)
+                : _categoryBody(selected),
           ),
-          Expanded(child: _body(selected)),
         ],
       ),
     );
   }
 
-  Widget _body(String? selectedId) {
-    if (selectedId == null) {
-      return EmptyState(
-        icon: Icons.cloud_outlined,
-        title: '还没有 API 源',
-        hint: 'API 源 = 一个返回 JSON 的搜索接口。\n'
-            '填接口地址和搜索路径模板，App 会自动把返回内容\n映射成统一的列表，顶栏下拉框可以随时切源。',
-        action: FilledButton.icon(
-          onPressed: () => _editSource(null),
-          icon: const Icon(Icons.add, size: 18),
-          label: const Text('添加 API 源'),
-        ),
-      );
-    }
+  /// 两个视图共用的「还没有 API 源」空态。
+  Widget _noSourceEmpty() {
+    return EmptyState(
+      icon: Icons.cloud_outlined,
+      title: '还没有 API 源',
+      hint: 'API 源 = 一个返回 JSON 的搜索接口。\n'
+          '填接口地址和搜索路径模板，App 会自动把返回内容\n映射成统一的列表，顶栏下拉框可以随时切源。',
+      action: FilledButton.icon(
+        onPressed: () => _editSource(null),
+        icon: const Icon(Icons.add, size: 18),
+        label: const Text('添加 API 源'),
+      ),
+    );
+  }
+
+  /// 部分失败横幅（搜索 / 分类视图共用）：只提示哪些源没返回，不阻塞成功结果。
+  Widget _failedBanner(List<String> failed) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+      child: Row(
+        children: [
+          const Icon(Icons.warning_amber_rounded, size: 13, color: Colors.white30),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '${failed.length} 个源没返回：${failed.join('、')}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white30, fontSize: 11),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------- 搜索视图
+
+  Widget _searchBody(String? selectedId) {
+    if (selectedId == null) return _noSourceEmpty();
 
     if (_searching && _hits.isEmpty) {
       return const Center(child: CircularProgressIndicator(strokeWidth: 2));
@@ -337,13 +895,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
       );
     }
 
-    if (_hits.isEmpty) {
-      return const EmptyState(
-        icon: Icons.travel_explore,
-        title: '输入关键词搜一下',
-        hint: '聚合模式会同时搜所有 API 源，\n同一部剧在不同源的结果会归到一张卡片上',
-      );
-    }
+    if (_hits.isEmpty) return _idleBody();
 
     return Column(
       children: [
@@ -363,105 +915,211 @@ class _BrowseScreenState extends State<BrowseScreen> {
               ],
             ),
           ),
-        if (_failed.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-            child: Row(
-              children: [
-                const Icon(Icons.warning_amber_rounded, size: 13, color: Colors.white30),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    '${_failed.length} 个源没返回：${_failed.join('、')}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white30, fontSize: 11),
-                  ),
-                ),
-              ],
-            ),
-          ),
+        if (_failed.isNotEmpty) _failedBanner(_failed),
         Expanded(
-          child: GridView.builder(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 150,
-              mainAxisSpacing: 14,
-              crossAxisSpacing: 10,
-              childAspectRatio: 0.56,
-            ),
+          // 分组列表：每部剧一个可展开 section，替代原来的网格 ——
+          // 选集是搜索页的主交互，列表更适合展示「每集 N 源命中」
+          child: ListView.builder(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 24),
             itemCount: _hits.length,
             itemBuilder: (_, i) {
               final hit = _hits[i];
-              final opening = hit.entries.any((e) => e.openKey == _openingId);
-              return GestureDetector(
-                onTap: () => hit.entries.length == 1 ? _open(hit.entries.first) : _pickEntry(hit),
-                child: Stack(
-                  children: [
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        ClipRRect(
-                          borderRadius: kCardRadius,
-                          child: Stack(
-                            children: [
-                              hit.poster != null
-                                  ? AspectRatio(
-                                      aspectRatio: 2 / 3,
-                                      child: Image.network(
-                                        hit.poster!,
-                                        fit: BoxFit.cover,
-                                        errorBuilder: (_, __, ___) => PosterFallback(title: hit.title),
-                                      ),
-                                    )
-                                  : PosterFallback(title: hit.title),
-                              if (hit.entries.length > 1)
-                                Positioned(
-                                  top: 6,
-                                  left: 6,
-                                  child: Chip2(label: '${hit.entries.length} 源'),
-                                ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          hit.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13, height: 1.25, color: Colors.white),
-                        ),
-                        Text(
-                          hit.entries.length == 1
-                              ? hit.entries.first.source.name
-                              : '${hit.entries.map((e) => e.source.name).toSet().length} 个源可选',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 11, color: Colors.white38),
-                        ),
-                      ],
-                    ),
-                    if (opening)
-                      Positioned.fill(
-                        child: Container(
-                          decoration: BoxDecoration(color: Colors.black54, borderRadius: kCardRadius),
-                          child: const Center(
-                            child: SizedBox(
-                              width: 22,
-                              height: 22,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
+              return _SeriesSection(
+                hit: hit,
+                expanded: _expanded.contains(hit.key),
+                loading: _loadingSections.contains(hit.key),
+                rows: _rowsCache[hit.key],
+                openingId: _openingId,
+                onToggle: () => _toggleSection(hit),
+                onPlayRow: (ri) {
+                  final rows = _rowsCache[hit.key];
+                  if (rows != null && ri >= 0 && ri < rows.length) {
+                    _playBestRow('${hit.key}:$ri', rows[ri]);
+                  }
+                },
+                onPickSource: (ri) {
+                  final rows = _rowsCache[hit.key];
+                  if (rows != null && ri >= 0 && ri < rows.length) {
+                    _pickCandidate('${hit.key}:$ri', rows[ri]);
+                  }
+                },
               );
             },
           ),
         ),
       ],
     );
+  }
+
+  /// 搜索空闲态：搜索记录 chips（历史为空整块隐藏）+ 引导空态。
+  Widget _idleBody() {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
+      children: [
+        if (_history.isNotEmpty) ...[
+          Row(
+            children: [
+              const Text('搜索记录',
+                  style: TextStyle(
+                      color: Colors.white38, fontSize: 12, fontWeight: FontWeight.w600)),
+              const Spacer(),
+              TextButton(
+                onPressed: _clearHistory,
+                child: const Text('清空', style: TextStyle(fontSize: 12, color: Colors.white38)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final h in _history)
+                InputChip(
+                  label: Text(h),
+                  labelStyle: const TextStyle(fontSize: 12.5, color: Colors.white70),
+                  backgroundColor: kElevatedSurfaceColor,
+                  side: BorderSide.none,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                  deleteIcon: const Icon(Icons.close, size: 14),
+                  deleteIconColor: Colors.white30,
+                  // 点主体 = 立刻重搜该词；点 X = 只删这一条历史
+                  onPressed: () {
+                    _query.text = h;
+                    _search();
+                  },
+                  onDeleted: () => _removeHistory(h),
+                ),
+            ],
+          ),
+          const SizedBox(height: 24),
+        ],
+        const EmptyState(
+          icon: Icons.travel_explore,
+          title: '输入关键词搜一下',
+          hint: '聚合模式会同时搜所有 API 源，\n同一部剧在不同源的结果会归到一张卡片上，\n展开卡片能看到每一集有几个源，点集默认播最清晰的一路',
+        ),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------- 分类视图
+
+  Widget _categoryBody(String? selectedId) {
+    if (selectedId == null) return _noSourceEmpty();
+
+    if (_catSources().isEmpty) {
+      final label = _mode.label;
+      return EmptyState(
+        icon: Icons.live_tv_outlined,
+        title: '没有 CMS 采集源',
+        hint: '分类浏览依赖苹果CMS（maccms）采集接口\n（地址含 api.php/provide/vod）。\n'
+            '当前选中的源里没有这类源，\n可以点右上角 tune 导入一份「采集盒」订阅。',
+        action: FilledButton.icon(
+          onPressed: () => _searchByKeyword(label),
+          icon: const Icon(Icons.search, size: 18),
+          label: Text('按关键词搜索「$label」'),
+        ),
+      );
+    }
+
+    if (_catLoading && _catHits.isEmpty) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+    }
+
+    if (_catHits.isEmpty) {
+      return Column(
+        children: [
+          if (_catFailed.isNotEmpty) _failedBanner(_catFailed),
+          Expanded(
+            child: EmptyState(
+              icon: Icons.inbox_outlined,
+              title: '这个分类暂时没有内容',
+              hint: _catFailed.isNotEmpty
+                  ? '本轮所有源都没返回，稍后重试或换个源'
+                  : '源的最近更新流里没有这个分类的内容，\n换个源或稍后再来看看',
+              action: OutlinedButton.icon(
+                onPressed: () {
+                  setState(_resetCat);
+                  _loadCatPage(1);
+                },
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('重试'),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Column(
+      children: [
+        if (_catFailed.isNotEmpty) _failedBanner(_catFailed),
+        Expanded(
+          child: NotificationListener<ScrollNotification>(
+            // 滚动接近底部 = 拉下一页：每个没翻完的源 pg+1 并行拉，追加合并重归组
+            onNotification: (n) {
+              if (n.metrics.pixels >= n.metrics.maxScrollExtent - 300) _loadMoreCat();
+              return false;
+            },
+            child: CustomScrollView(
+              slivers: [
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  sliver: SliverGrid(
+                    gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 150,
+                      mainAxisSpacing: 14,
+                      crossAxisSpacing: 10,
+                      childAspectRatio: 0.56,
+                    ),
+                    delegate: SliverChildBuilderDelegate(
+                      (context, i) {
+                        final hit = _catHits[i];
+                        return _SeriesGridCard(
+                          hit: hit,
+                          opening: hit.entries.any((e) => e.openKey == _openingId),
+                          onTap: () => hit.entries.length == 1
+                              ? _open(hit.entries.first)
+                              : _pickEntry(hit),
+                        );
+                      },
+                      childCount: _catHits.length,
+                    ),
+                  ),
+                ),
+                SliverToBoxAdapter(child: _catFooter()),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 分页 footer：加载中转圈、到底提示「没有更多」，其余情况只占位。
+  Widget _catFooter() {
+    if (_catLoading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 18),
+        child: Center(
+          child: SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white30),
+          ),
+        ),
+      );
+    }
+    if (_catDone) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 18),
+        child: Center(
+          child: Text('没有更多了', style: TextStyle(color: Colors.white24, fontSize: 12)),
+        ),
+      );
+    }
+    return const SizedBox(height: 16);
   }
 
   /// 拿当前填的基础地址 + 搜索模板发一次样例请求，把响应喂给用户自备的大模型，
@@ -581,9 +1239,11 @@ class _BrowseScreenState extends State<BrowseScreen> {
                     await state.deleteSource(s);
                     if (mounted) {
                       setState(() {
-                        _hits = const [];
-                        _failed = const [];
+                        _clearSearchResults();
+                        // 源没了：分类视图的目标源集合变了，旧数据作废
+                        _resetCat();
                       });
+                      if (_mode != _BrowseMode.search) _loadCatPage(1);
                     }
                   },
                 ),
@@ -747,9 +1407,11 @@ class _BrowseScreenState extends State<BrowseScreen> {
     }
     if (!mounted) return;
     setState(() {
-      _hits = const [];
-      _failed = const [];
+      _clearSearchResults();
+      // 刚导入的采集源多半支持分类浏览：旧的空结果作废
+      _resetCat();
     });
+    if (_mode != _BrowseMode.search) _loadCatPage(1);
     final parts = <String>[
       if (n > 0) '$n 个点播源',
       if (liveOk > 0) '$liveOk 个直播列表',
@@ -919,6 +1581,330 @@ class _BrowseScreenState extends State<BrowseScreen> {
     if (!mounted) return;
     setState(() {
       if (existing != null) _sourceId = existing.id;
+      // 新增/改名的源可能改变 CMS 源集合，分类视图重拉
+      if (_mode != _BrowseMode.search) _resetCat();
     });
+    if (_mode != _BrowseMode.search) _loadCatPage(1);
+  }
+}
+
+// ---------------------------------------------------------------- 子 widget
+//
+// 状态源头全部留在 _BrowseScreenState，这里只传数据和回调 ——
+// 拆 widget 是为了控制 build 体积和 setState 范围，不引入第二份状态，
+// 避免跨 widget 同步问题。
+
+/// 顶部分类 tab 行：横向滚动 ChoiceChip，视觉对齐收藏页的 _FilterBar
+/// （选中绿底 0xFF00CC36）。
+class _ModeBar extends StatelessWidget {
+  const _ModeBar({required this.current, required this.onSelected});
+
+  final _BrowseMode current;
+  final ValueChanged<_BrowseMode> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 46,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        children: [
+          for (final m in _BrowseMode.values)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ChoiceChip(
+                label: Text(m.label),
+                selected: current == m,
+                showCheckmark: false,
+                labelStyle: TextStyle(
+                  fontSize: 12.5,
+                  color: current == m ? Colors.white : Colors.white54,
+                ),
+                selectedColor: const Color(0xFF00CC36),
+                backgroundColor: kElevatedSurfaceColor,
+                side: BorderSide.none,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                onSelected: (_) => onSelected(m),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 搜索结果里的一个可展开分组：头部（44x60 海报 + 剧名 + N 源 + 箭头/播放钮）
+/// + 展开后的跨源选集行。电影（并集单行且无集数）不展开，头部直接是播放钮。
+class _SeriesSection extends StatelessWidget {
+  const _SeriesSection({
+    required this.hit,
+    required this.expanded,
+    required this.loading,
+    required this.rows,
+    required this.openingId,
+    required this.onToggle,
+    required this.onPlayRow,
+    required this.onPickSource,
+  });
+
+  final SeriesHit hit;
+  final bool expanded;
+
+  /// 正在补拉详情（section 体内显示小转圈）
+  final bool loading;
+
+  /// 跨源选集并集；首次点击懒加载完成前为 null
+  final List<EpisodeRow>? rows;
+
+  /// 全局「正在打开」标记，行级 key = '${hit.key}:$行号'
+  final String? openingId;
+
+  final VoidCallback onToggle;
+  final ValueChanged<int> onPlayRow;
+  final ValueChanged<int> onPickSource;
+
+  bool get _isMovie => rows != null && rows!.length == 1 && rows!.first.epNum == null;
+
+  @override
+  Widget build(BuildContext context) {
+    final list = rows ?? const <EpisodeRow>[];
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: kElevatedSurfaceColor,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: onToggle,
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: SizedBox(
+                      width: 44,
+                      height: 60,
+                      child: hit.poster != null && hit.poster!.isNotEmpty
+                          ? Image.network(
+                              hit.poster!,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => PosterFallback(title: hit.title),
+                            )
+                          : PosterFallback(title: hit.title),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          hit.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            height: 1.25,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Chip2(label: '${hit.entries.length} 源'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  if (_isMovie)
+                    // 电影：头部点击不展开，直接走「最清晰」播放流程
+                    const Icon(Icons.play_circle_outline, color: Color(0xFF00CC36), size: 28)
+                  else
+                    AnimatedRotation(
+                      turns: expanded ? 0.5 : 0,
+                      duration: const Duration(milliseconds: 180),
+                      child: const Icon(Icons.expand_more, color: Colors.white38),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          if (loading)
+            const Padding(
+              padding: EdgeInsets.fromLTRB(14, 0, 14, 12),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 13,
+                    height: 13,
+                    child: CircularProgressIndicator(strokeWidth: 1.5, color: Colors.white38),
+                  ),
+                  SizedBox(width: 8),
+                  Text('正在拉取详情…', style: TextStyle(color: Colors.white38, fontSize: 11)),
+                ],
+              ),
+            ),
+          if (expanded && !loading && list.isEmpty)
+            const Padding(
+              padding: EdgeInsets.fromLTRB(14, 0, 14, 12),
+              child: Text('没从这组源里拿到选集',
+                  style: TextStyle(color: Colors.white30, fontSize: 12)),
+            ),
+          if (expanded && list.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Column(
+                children: [
+                  for (var i = 0; i < list.length; i++) ...[
+                    if (i > 0)
+                      const Divider(
+                          height: 1, thickness: 0.5, indent: 14, endIndent: 14, color: Colors.white10),
+                    _EpisodeTile(
+                      row: list[i],
+                      opening: openingId == '${hit.key}:$i',
+                      onTap: () => onPlayRow(i),
+                      onLongPress: () => onPickSource(i),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 一集的行：左边选集名，右边「N 源」角标 + 播放小图标（打开中换成小转圈）。
+/// 点击 = 默认播最清晰；长按 = 手选源。
+class _EpisodeTile extends StatelessWidget {
+  const _EpisodeTile({
+    required this.row,
+    required this.opening,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  final EpisodeRow row;
+  final bool opening;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: opening ? null : onTap,
+      onLongPress: opening ? null : onLongPress,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                row.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Chip2(label: '${row.sourceCount} 源'),
+            const SizedBox(width: 8),
+            opening
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white54),
+                  )
+                : const Icon(Icons.play_arrow, size: 20, color: Colors.white54),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 分类视图的网格卡片：海报 + N 源角标 + 标题 + 源名行
+/// （原浏览页网格卡片原样抽出，视觉不变）。
+class _SeriesGridCard extends StatelessWidget {
+  const _SeriesGridCard({required this.hit, required this.opening, required this.onTap});
+
+  final SeriesHit hit;
+  final bool opening;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Stack(
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ClipRRect(
+                borderRadius: kCardRadius,
+                child: Stack(
+                  children: [
+                    hit.poster != null
+                        ? AspectRatio(
+                            aspectRatio: 2 / 3,
+                            child: Image.network(
+                              hit.poster!,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => PosterFallback(title: hit.title),
+                            ),
+                          )
+                        : PosterFallback(title: hit.title),
+                    if (hit.entries.length > 1)
+                      Positioned(
+                        top: 6,
+                        left: 6,
+                        child: Chip2(label: '${hit.entries.length} 源'),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                hit.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 13, height: 1.25, color: Colors.white),
+              ),
+              Text(
+                hit.entries.length == 1
+                    ? hit.entries.first.source.name
+                    : '${hit.entries.map((e) => e.source.name).toSet().length} 个源可选',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11, color: Colors.white38),
+              ),
+            ],
+          ),
+          if (opening)
+            Positioned.fill(
+              child: Container(
+                decoration: BoxDecoration(color: Colors.black54, borderRadius: kCardRadius),
+                child: const Center(
+                  child: SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 }

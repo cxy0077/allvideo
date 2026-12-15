@@ -7,10 +7,16 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../core/episode.dart';
 import '../core/format.dart';
+import '../core/hls.dart';
+import '../core/llm_defaults.dart';
 import '../core/theme.dart';
 import '../data/aggregator.dart';
 import '../data/api_client.dart';
+import '../data/llm_chat.dart';
+import '../data/llm_mapper.dart';
+import '../data/quality.dart';
 import '../data/repository.dart';
+import '../data/subtitles.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
@@ -54,6 +60,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 换源搜索/切换进行中，盖一层转圈防重复触发。
   bool _switching = false;
 
+  /// 转圈层文案：换源和切清晰度共用同一层遮罩，各自报各自在等什么。
+  /// 置 _switching=true 时一起写，落回 false 时一起清。
+  String? _switchingLabel;
+
+  /// 当前「实际在播」的清晰度档位（地址 + 人话标签）。
+  /// null = 没切过档，播的是条目原始地址 —— HLS 主列表交给 ffmpeg 自己
+  /// 挑档（默认挑最高）。只有 _switchQuality 成功才写；_open 一律重置回 null。
+  String? _activeQualityUrl;
+  String? _activeQualityLabel;
+
   int _index = 0;
   bool _controlsVisible = true;
   bool _scrubbing = false;
@@ -66,6 +82,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Tracks _tracks = const Tracks();
   double _rate = 1.0;
   double _volume = 100;
+
+  /// 全局字幕开关（kv 'subtitles_enabled' 持久化，默认开）。
+  /// 与「字幕轨」单次选择的区别：开关在每次起播后都压掉字幕轨，
+  /// 记住之后切集/连播/换源/切清晰度全都跟随，不用每集手动关。
+  bool _subsEnabled = true;
   String? _error;
   String? _flash;
   Offset? _doubleTapAt;
@@ -102,11 +123,39 @@ class _PlayerScreenState extends State<PlayerScreen> {
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
 
     // 放到首帧之后再 open：_open 里有 setState，在 initState 里同步调用不安全。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      // mpv 属性必须赶在第一次 open 之前设好 —— load-unsafe-playlist 在
+      // loadfile 展开播放列表那一刻就会被检查，晚一步照样报 unsafe。
+      await _tuneMpv();
+      if (!mounted) return;
+      // 字幕开关也要在首集起播前读到，否则关闭状态第一集会闪一下字幕
+      _subsEnabled = await _repo.getBool('subtitles_enabled', fallback: true);
       if (!mounted) return;
       _open(_index, resume: true);
       _scheduleHide();
     });
+  }
+
+  /// mpv 行为微调（只对桌面/移动端的 NativePlayer 生效，web 端直接跳过）：
+  ///
+  /// 1. load-unsafe-playlist：采集站给的「播放地址」经常是普通 m3u/m3u8
+  ///    播放列表而不是标准 HLS，media_kit 内置的 libmpv 默认把网络播放列表
+  ///    当不安全内容拒载（报错 "Use the --load-unsafe-playlist to load it
+  ///    anyway."）。新旧 mpv 的选项名单复数拼写不同，两个都设 ——
+  ///    不存在的属性 mpv 只会静默忽略，不会抛。
+  /// 2. force-seekable：部分 HTTP 直链不声明 Range 支持，mpv 判为不可
+  ///    seek，快进/快退点了毫无反应；强制可 seek 后靠解复用缓存跳转。
+  Future<void> _tuneMpv() async {
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+    try {
+      await platform.setProperty('load-unsafe-playlist', 'yes');
+      await platform.setProperty('load-unsafe-playlists', 'yes');
+      await platform.setProperty('force-seekable', 'yes');
+    } catch (_) {
+      // 设置失败不挡播放，最多维持 mpv 默认行为。
+    }
   }
 
   void _bind() {
@@ -152,6 +201,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _position = Duration.zero;
       _duration = Duration.zero;
       _favOverride = null;
+      // 切集 / 换源 / 重试 / 自动连播都走 _open：回到该集「原始地址」重新从
+      // 主播放列表起播（ffmpeg 自己挑档），手动切过的档位状态在这里统一作废。
+      _activeQualityUrl = null;
+      _activeQualityLabel = null;
     });
 
     Duration? start = forceStart;
@@ -170,6 +223,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     } catch (e) {
       if (mounted) setState(() => _error = '无法打开：$e');
       return;
+    }
+
+    if (!_subsEnabled) {
+      // mpv 起播默认自动挑字幕轨;全局开关关闭时每次 open 后压掉。
+      // 不靠 mpv 的 sid 选项跨 loadfile 持久 —— media_kit 的 stop/open
+      // 链路对选项保留没有承诺,每集补一刀最稳。
+      await _player.setSubtitleTrack(SubtitleTrack.no());
     }
 
     await _repo.markPlaying(item.id);
@@ -222,11 +282,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _seekBy(Duration delta) async {
-    if (_isLive) return;
+    // 时长未知不能一刀切当直播禁掉 seek：不少点播流（普通 m3u8 播放列表、
+    // 元数据不全的 HLS）要播一阵才报出 duration，之前一律直接 return，
+    // 表现就是「快进点了没啥用」。没有时长就基于当前位置相对跳；
+    // 真是直播流，mpv 也只会在缓存范围内移动，无副作用。
+    final hasDuration = _duration > Duration.zero;
+    if (!hasDuration && _position == Duration.zero) return; // 还没起播，没得跳
+
     // Duration 没有 clamp —— 那是 num 上的方法。手动夹一下。
     var target = _position + delta;
     if (target < Duration.zero) target = Duration.zero;
-    if (target > _duration) target = _duration;
+    // 上限只在 duration 可信时夹：有的流报出的 duration 比实际播放位置还小，
+    // 夹过去等于往回跳到片头 —— 「快进反而从头播」就是这么来的。
+    if (hasDuration && _duration >= _position && target > _duration) {
+      target = _duration;
+    }
     await _player.seek(target);
     if (!mounted) return;
     setState(() => _position = target);
@@ -371,22 +441,23 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ),
               ),
 
-            // 换源进行中：盖一层半透明转圈，顺便挡住手势防重复触发
+            // 换源/切清晰度进行中：盖一层半透明转圈，顺便挡住手势防重复触发。
+            // 文案抽成 _switchingLabel —— 两条路径共用这层遮罩
             if (_switching)
               Container(
                 color: Colors.black54,
                 alignment: Alignment.center,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
-                  children: const [
-                    SizedBox(
+                  children: [
+                    const SizedBox(
                       width: 34,
                       height: 34,
                       child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white70),
                     ),
-                    SizedBox(height: 12),
-                    Text('正在其他源查找同一集…',
-                        style: TextStyle(color: Colors.white70, fontSize: 13)),
+                    const SizedBox(height: 12),
+                    Text(_switchingLabel ?? '',
+                        style: const TextStyle(color: Colors.white70, fontSize: 13)),
                   ],
                 ),
               ),
@@ -431,6 +502,65 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _setVolume(double v) {
     setState(() => _volume = v);
     _player.setVolume(v);
+  }
+
+  /// 全局字幕开关：立即生效并持久化（kv 'subtitles_enabled'），
+  /// 之后的切集 / 自动连播 / 换源 / 切清晰度全部跟随（_open 里每次起播
+  /// 会按这个开关压字幕轨）。
+  Future<void> _toggleSubtitles() async {
+    final v = !_subsEnabled;
+    setState(() => _subsEnabled = v);
+    unawaited(_repo.setBool('subtitles_enabled', v));
+    await _player.setSubtitleTrack(v ? SubtitleTrack.auto() : SubtitleTrack.no());
+    if (!mounted) return;
+    _showFlash(v ? '字幕已开启' : '字幕已关闭');
+  }
+
+  /// 在线字幕入口。结构上刻意拆成两段：弹层（[_OnlineSubtitleSheet]）只负责
+  /// 「搜索 + 选择」，pop 把选中的 [SubtitleResult] 传回来；下载 + 挂载字幕轨
+  /// 全在主 State 里做 —— pop 之后弹层已经 dispose，不能再碰它的 context。
+  ///
+  /// 下载期间不盖全屏 _switching 遮罩：用户刚做完主动选择，flash 提示足够，
+  /// 盖遮罩反而挡住视频让人以为卡了。
+  Future<void> _onlineSubtitles() async {
+    if (_items.isEmpty) return;
+    final picked = await showModalBottomSheet<SubtitleResult>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kElevatedSurfaceColor,
+      builder: (ctx) => _OnlineSubtitleSheet(
+        repo: _repo,
+        initialQuery: parseEpisode(_current.title)?.seriesName ?? _current.title,
+      ),
+    );
+    if (picked == null || !mounted) return;
+
+    _showFlash('正在下载字幕…');
+    final token = (await _repo.getSetting('assrt_token') ?? '').trim();
+    final path = await SubtitleRepo.download(picked, assrtToken: token);
+    if (!mounted) return;
+    if (path == null) {
+      _showFlash('字幕下载失败');
+      return;
+    }
+
+    try {
+      // setSubtitleTrack(uri) 会把本地文件挂成「当前字幕轨」，与既有字幕轨
+      // 菜单完全兼容：之后用户仍可用「字幕轨」切回内嵌轨或关闭
+      await _player.setSubtitleTrack(SubtitleTrack.uri(path));
+    } catch (_) {
+      if (!mounted) return;
+      _showFlash('字幕加载失败');
+      return;
+    }
+
+    // 手动挂了在线字幕 = 想开字幕：同步全局开关并持久化，与 _pickTrack 里
+    // 挑字幕轨的行为一致 —— 否则顶栏菜单显示「字幕：关」而画面里明明有字幕
+    if (!_subsEnabled) {
+      if (mounted) setState(() => _subsEnabled = true);
+      unawaited(_repo.setBool('subtitles_enabled', true));
+    }
+    _showFlash('字幕已加载');
   }
 
   Widget _chrome({required Alignment align, required List<Color> colors, required Widget child}) {
@@ -500,16 +630,43 @@ class _PlayerScreenState extends State<PlayerScreen> {
               onSelected: (v) {
                 // 不能写 `return _pickTrack(...)` —— onSelected 是 void 回调，
                 // 从 void 闭包里 return 一个 Future<void> 是编译错误。
-                if (v == 'sub') {
+                if (v == 'toggle') {
+                  _toggleSubtitles();
+                } else if (v == 'sub') {
                   _pickTrack(isSubtitle: true);
                 } else if (v == 'aud') {
                   _pickTrack(isSubtitle: false);
+                } else if (v == 'online') {
+                  _onlineSubtitles();
                 }
               },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'sub', child: Text('字幕轨', style: TextStyle(color: Colors.white))),
-                PopupMenuItem(value: 'aud', child: Text('音轨', style: TextStyle(color: Colors.white))),
+              itemBuilder: (_) => [
+                // 全局字幕开关放最上面：一键开/关是最高频操作，选轨是精细操作。
+                // 非 const：文案跟着 _subsEnabled 变。
+                PopupMenuItem(
+                  value: 'toggle',
+                  child: Text(
+                    _subsEnabled ? '字幕：开（点击关闭）' : '字幕：关（点击打开）',
+                    style: TextStyle(
+                        color: _subsEnabled ? Colors.white : Colors.white38),
+                  ),
+                ),
+                const PopupMenuItem(
+                    value: 'sub', child: Text('字幕轨', style: TextStyle(color: Colors.white))),
+                const PopupMenuItem(
+                    value: 'aud', child: Text('音轨', style: TextStyle(color: Colors.white))),
+                // 在线字幕是「搜索并挂载外挂字幕」的入口，频率低于切内嵌轨，排最后
+                const PopupMenuItem(
+                    value: 'online',
+                    child: Text('在线字幕…', style: TextStyle(color: Colors.white))),
               ],
+            ),
+            // 清晰度：先探测当前流，多档 HLS 才弹选择。顶栏在 Stack 里排在
+            // _switching 遮罩之上（遮罩挡不住它），所以这里必须显式禁用。
+            IconButton(
+              tooltip: _activeQualityLabel ?? '清晰度',
+              onPressed: _switching ? null : _pickQuality,
+              icon: const Icon(Icons.high_quality_outlined, color: Colors.white),
             ),
             IconButton(
               tooltip: _canSwitch ? '换源' : '没有其他 API 源可切换',
@@ -891,6 +1048,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (picked == -1) {
       if (isSubtitle) {
         await _player.setSubtitleTrack(SubtitleTrack.no());
+        // 选轨菜单里「关闭字幕」= 把全局开关也关掉,两处 UI 状态保持一致,
+        // 否则菜单显示「字幕:开」而实际没字幕
+        if (mounted) setState(() => _subsEnabled = false);
+        unawaited(_repo.setBool('subtitles_enabled', false));
       } else {
         await _player.setAudioTrack(AudioTrack.auto());
       }
@@ -901,6 +1062,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final uri = (raw == null || raw.isEmpty) ? (picked + 1).toString() : raw;
     if (isSubtitle) {
       await _player.setSubtitleTrack(SubtitleTrack.uri(uri));
+      // 手动挑了字幕轨说明想开字幕,同步全局开关(持久化,下集不用再挑)
+      if (!_subsEnabled) {
+        if (mounted) setState(() => _subsEnabled = true);
+        unawaited(_repo.setBool('subtitles_enabled', true));
+      }
     } else {
       await _player.setAudioTrack(AudioTrack.uri(uri));
     }
@@ -972,6 +1138,172 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
+  // ------------------------------------------------------------ 清晰度
+
+  /// 点「清晰度」按钮的完整流程：探测当前流 -> 弹档位选择 -> 切档。
+  ///
+  /// 关键不变量（别破坏）：
+  /// - 切档不碰 _items/_index、不调 markPlaying —— 进度仍由 _save 每 5 秒
+  ///   记在 _current.id 上（_save 逻辑完全不变），切档不算「开始播放新条目」；
+  /// - _onCompleted / 上下一集 / 自动连播 / 换源都走 _open()，会回到该集
+  ///   原始地址重新从主播放列表起播（ffmpeg 自己挑最高档），这是预期行为；
+  /// - 直播（_isLive，时长未知）也允许切档，但 start 必须传 null。
+  Future<void> _pickQuality() async {
+    if (_switching || _items.isEmpty) return;
+
+    // 探测是一次最多 8s 的网络请求：盖转圈层给反馈，顺便挡手势防重复触发
+    setState(() {
+      _switching = true;
+      _switchingLabel = '正在探测清晰度…';
+    });
+    final pl = await StreamQuality.probe(_current.mediaUrl, headers: _current.httpHeaders);
+    if (!mounted) return;
+    setState(() {
+      _switching = false;
+      _switchingLabel = null;
+    });
+
+    if (pl == null) {
+      // probe 把超时 / 非 200 / 没有 #EXTM3U 头统一吞成 null，不抛
+      _showFlash('这条流不是 HLS 或探测失败');
+      return;
+    }
+    if (!pl.canSwitchQuality) {
+      // isMaster==false（媒体播放列表，单清晰度）或只有一档，没得切
+      _showFlash('这条流只有一档清晰度');
+      return;
+    }
+
+    final picked = await _showQualitySheet(pl);
+    if (picked == null || !mounted) return;
+    // 弹层已关（pop(v) 就是关闭），这里只管切
+    await _switchQuality(picked);
+  }
+
+  /// 档位选择弹层。样式对齐 _showPlaylist：SafeArea + kElevatedSurfaceColor
+  /// 背景 + 标题行；行 = 大字档位名 + 小字参数，当前档位行尾打勾。
+  Future<HlsVariant?> _showQualitySheet(HlsPlaylist pl) {
+    // 「当前档位」判定：切过档按 _activeQualityUrl 匹配 url；没切过时播的是
+    // 原始主列表地址，ffmpeg 默认挑最高档，所以拿 best 的 url 匹配。
+    final activeUrl = _activeQualityUrl ?? pl.best?.url;
+
+    return showModalBottomSheet<HlsVariant>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kElevatedSurfaceColor,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: Text('清晰度',
+                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+            ),
+            for (final v in pl.variants) _qualityTile(ctx, v, v.url == activeUrl),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 弹层里的一行档位。小字只算一次，别在 build 里对同一档位重复拼串。
+  Widget _qualityTile(BuildContext ctx, HlsVariant v, bool active) {
+    final meta = _variantMeta(v);
+    return ListTile(
+      dense: true,
+      title: Text(
+        v.qualityLabel,
+        style: TextStyle(
+          color: active ? const Color(0xFF00CC36) : Colors.white,
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      subtitle: meta.isEmpty
+          ? null
+          : Text(meta, style: const TextStyle(color: Colors.white38, fontSize: 11)),
+      trailing:
+          active ? const Icon(Icons.check_circle, size: 20, color: Color(0xFF00CC36)) : null,
+      onTap: () => Navigator.of(ctx).pop(v),
+    );
+  }
+
+  /// 档位小字：'1920x1080 · 带宽 4.5 Mbps'。
+  /// 带宽 ~/100000/10 = 截到一位小数的 Mbps（4500000 -> 4.5）；
+  /// bandwidth 缺席省略带宽段，纯音频档没有分辨率也省略。
+  static String _variantMeta(HlsVariant v) {
+    // 先落局部变量再判空：跨库的 public 字段不吃类型提升，
+    // 直接 `if (v.width != null)` 之后再插值 v.width 仍是 int?
+    final w = v.width;
+    final h = v.height;
+    final b = v.bandwidth;
+    final parts = <String>[
+      if (w != null && h != null) '${w}x$h',
+      if (b != null) '带宽 ${(b ~/ 100000) / 10} Mbps',
+    ];
+    return parts.join(' · ');
+  }
+
+  /// 执行切档：重开选中档位的地址，位置和播放态手动带过去。
+  /// 只是「同一条流换一档」：不动 _items/_index、不碰 markPlaying，
+  /// _save 继续把进度记在 _current.id 上。
+  Future<void> _switchQuality(HlsVariant v) async {
+    // 重开流会把 _position/_duration 冲掉，先存「现场」。isLive 也要此刻
+    // 定格：失败的 open 可能把 duration 打回 0，兜底时再读 _isLive 会把
+    // 点播误判成直播、丢掉续播位置。
+    final pos = _position;
+    final wasPlaying = _playing;
+    final isLive = _isLive;
+
+    setState(() {
+      _switching = true;
+      _switchingLabel = '正在探测清晰度…';
+    });
+    try {
+      // 直播没有可续的时间轴，start 传 null；点播用 demuxer 级 start 直接
+      // 落在原位置（同 _open 里 Media 的用法，不是「从头播再 seek」）
+      await _player.open(
+        Media(v.url, start: isLive ? null : pos, httpHeaders: _current.httpHeaders),
+        play: wasPlaying,
+      );
+      // 重开流后 mpv 会重新自动挑字幕轨，全局开关关着就再压一次
+      if (!_subsEnabled) await _player.setSubtitleTrack(SubtitleTrack.no());
+      if (!mounted) return;
+      setState(() {
+        _activeQualityUrl = v.url;
+        _activeQualityLabel = v.qualityLabel;
+      });
+      _showFlash('已切到 ${v.qualityLabel}');
+    } catch (_) {
+      if (!mounted) return;
+      // 切档失败：档位状态作废 —— 下面回到原始地址，档位重新由 ffmpeg 挑
+      setState(() {
+        _activeQualityUrl = null;
+        _activeQualityLabel = null;
+      });
+      _showFlash('切换清晰度失败');
+      // 兜底重开条目原始地址：宁可档位回到默认，也别停在黑屏
+      try {
+        await _player.open(
+          Media(_current.mediaUrl, start: isLive ? null : pos, httpHeaders: _current.httpHeaders),
+          play: wasPlaying,
+        );
+        if (!_subsEnabled) await _player.setSubtitleTrack(SubtitleTrack.no());
+      } catch (_) {
+        // 兜底也失败就不再折腾：mpv 的错误会经 stream.error 走现有 _error 层
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _switching = false;
+          _switchingLabel = null;
+        });
+      }
+    }
+  }
+
   // ------------------------------------------------------------ 换源
 
   /// 存在「当前条目所属源之外」的 API 源才可切换。当前条目来自
@@ -1018,11 +1350,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _save();
     if (!mounted) return;
 
-    setState(() => _switching = true);
+    setState(() { _switching = true; _switchingLabel = '正在其他源查找同一集…'; });
     final outcomes = await Aggregator.searchAll(others, query);
     final cands = Aggregator.sameSeries(outcomes, _current.title);
     if (!mounted) return;
-    setState(() => _switching = false);
+    setState(() { _switching = false; _switchingLabel = null; });
 
     if (cands.isEmpty) {
       final failed = outcomes.where((o) => !o.ok).length;
@@ -1089,7 +1421,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 执行切换：补详情（如需）-> 集数对齐 -> 落库 -> 迁移进度 -> 重新起播。
   Future<void> _switchTo(SourcedMedia sm) async {
     final messenger = ScaffoldMessenger.of(context);
-    setState(() => _switching = true);
+    setState(() { _switching = true; _switchingLabel = '正在其他源查找同一集…'; });
 
     var media = sm.media;
     if (!media.hasPlays) {
@@ -1107,7 +1439,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (!mounted) return;
 
     if (!media.hasPlays) {
-      setState(() => _switching = false);
+      setState(() { _switching = false; _switchingLabel = null; });
       messenger.showSnackBar(const SnackBar(content: Text('这个源没拿到播放地址')));
       return;
     }
@@ -1122,11 +1454,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     var idx = match.index;
     if (match.confidence == MatchConfidence.none && media.plays.length > 1) {
       // 匹配拿不准 → 绝不自动猜，弹选集让用户自己点
-      setState(() => _switching = false);
+      setState(() { _switching = false; _switchingLabel = null; });
       final picked = await _showPlayPicker(media);
       if (picked == null || !mounted) return;
       idx = picked;
-      setState(() => _switching = true);
+      setState(() { _switching = true; _switchingLabel = '正在其他源查找同一集…'; });
     }
 
     final pos = _position;
@@ -1138,7 +1470,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
     if (items.isEmpty) {
       if (!mounted) return;
-      setState(() => _switching = false);
+      setState(() { _switching = false; _switchingLabel = null; });
       return;
     }
     idx = idx.clamp(0, items.length - 1);
@@ -1154,6 +1486,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     setState(() {
       _switching = false;
+      _switchingLabel = null;
       _items = items;
       _index = idx; // 先夹好，避免 build 在 _open 之前用旧下标越界
       _error = null;
@@ -1223,4 +1556,372 @@ class _TrackRow {
   final String label;
   final String? language;
   final bool active;
+}
+
+/// 在线字幕搜索弹层：一个小型搜索页（搜索行 + 数据源状态 + 结果列表）。
+///
+/// 只做「搜索 + 选择」：点结果行 pop(SubtitleResult)，下载和挂载字幕轨由
+/// _PlayerScreenState._onlineSubtitles 负责 —— 弹层 pop 后就 dispose 了，
+/// 不能再用它的 context 做异步后续。所有 await 之后都查 mounted。
+class _OnlineSubtitleSheet extends StatefulWidget {
+  const _OnlineSubtitleSheet({required this.repo, required this.initialQuery});
+
+  final Repository repo;
+
+  /// 预填的搜索词（调用方用 parseEpisode 取过剧名）。
+  final String initialQuery;
+
+  @override
+  State<_OnlineSubtitleSheet> createState() => _OnlineSubtitleSheetState();
+}
+
+class _OnlineSubtitleSheetState extends State<_OnlineSubtitleSheet> {
+  late final TextEditingController _input =
+      TextEditingController(text: widget.initialQuery);
+
+  bool _searching = false;
+
+  /// 是否已经搜过至少一次：区分「还没搜」和「搜了没结果」两种空态文案。
+  bool _searched = false;
+
+  /// AI 译名请求在飞：等待中按钮换转圈，防连点发重复请求。
+  bool _translating = false;
+
+  List<SubtitleResult> _results = const [];
+  String? _error;
+
+  /// assrt token（kv 'assrt_token'）。为空则只搜 OpenSubtitles。
+  String _assrtToken = '';
+
+  /// AI 译名的系统提示词：只要英文原名本身。即便如此模型偶尔仍会带
+  /// 引号/句号，回来后本地再剥一层（见 [_translate]）。
+  static const _kTranslateSystem =
+      '你是片名翻译引擎。把用户给的影视片名翻译成最通行的英文原名，只输出英文名本身，不要任何解释、标点或引号。';
+
+  @override
+  void initState() {
+    super.initState();
+    // initState 不能 await：首帧后先读 assrt token 再自动搜一次 ——
+    // 顺序不能反，否则首搜赶不上 assrt 源
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _bootstrap();
+    });
+  }
+
+  Future<void> _bootstrap() async {
+    final token = (await widget.repo.getSetting('assrt_token') ?? '').trim();
+    if (!mounted) return;
+    setState(() => _assrtToken = token);
+    await _runSearch();
+  }
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  // ------------------------------------------------------------ 搜索 / 翻译
+
+  Future<void> _runSearch() async {
+    final q = _input.text.trim();
+    if (q.isEmpty || _searching) return;
+    setState(() {
+      _searching = true;
+      _error = null;
+    });
+    final res = await SubtitleRepo.search(q, assrtToken: _assrtToken);
+    if (!mounted) return;
+    setState(() {
+      _searching = false;
+      _searched = true;
+      _results = res.items;
+      // 有结果时部分源挂了不打扰用户；全空才把错误原因亮出来
+      _error = res.items.isEmpty ? res.error : null;
+    });
+  }
+
+  /// AI 译名：OpenSubtitles 的全文索引建在英文字段上，中文片名几乎搜不到；
+  /// 用用户配置的大模型（llm_* kv，空回落 LlmDefaults，读法与 ai_screen 一致）
+  /// 把当前搜索词翻成英文通行名，填回搜索框并自动重搜。
+  Future<void> _translate() async {
+    final q = _input.text.trim();
+    if (q.isEmpty || _translating || _searching) return;
+    setState(() {
+      _translating = true;
+      _error = null;
+    });
+    try {
+      final cfg = await Future.wait([
+        widget.repo.getSetting('llm_endpoint'),
+        widget.repo.getSetting('llm_key'),
+        widget.repo.getSetting('llm_model'),
+        widget.repo.getSetting('llm_protocol'),
+      ]);
+      if (!mounted) return;
+      final endpoint = (cfg[0] ?? '').trim();
+      final key = (cfg[1] ?? '').trim();
+      final model = (cfg[2] ?? '').trim();
+
+      final reply = await LlmChat.send(
+        endpoint: endpoint.isNotEmpty ? endpoint : LlmDefaults.endpoint,
+        apiKey: key.isNotEmpty ? key : LlmDefaults.apiKey,
+        model: model.isNotEmpty ? model : LlmDefaults.model,
+        protocol: LlmMapper.parseProtocol(cfg[3]),
+        system: _kTranslateSystem,
+        messages: [ChatMessage(role: 'user', content: q)],
+        maxTokens: 100, // 片名翻译不需要长文，小上限省时省 token
+      );
+      if (!mounted) return;
+
+      // 剥掉模型偶尔仍然带上的引号 / 书名号 / 句读
+      final name = reply
+          .trim()
+          .replaceAll(RegExp(r'''^["'“”‘’《》\s]+'''), '')
+          .replaceAll(RegExp(r'''["'“”‘’《》\s。.]+$'''), '');
+      if (name.isEmpty) {
+        setState(() {
+          _translating = false;
+          _error = 'AI 翻译失败：模型没返回有效内容';
+        });
+        return;
+      }
+      _input.text = name;
+      setState(() => _translating = false);
+      await _runSearch(); // 翻译成功自动用英文名重搜
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _translating = false;
+        _error = 'AI 翻译失败：${_briefError(e)}';
+      });
+    }
+  }
+
+  /// 配置 / 清除 assrt token（kv 'assrt_token'）。留空保存即清除。
+  Future<void> _configureAssrtToken() async {
+    final ctrl = TextEditingController(text: _assrtToken);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: const Text('assrt 字幕源'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: ctrl,
+              style: const TextStyle(color: Colors.white, fontSize: 14),
+              decoration: const InputDecoration(
+                isDense: true,
+                hintText: 'API token（留空保存 = 清除）',
+              ),
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              'assrt.net 免费注册即可拿到 token，中文/国产剧字幕覆盖最好；'
+              '留空则只用 OpenSubtitles。token 只存本机数据库。',
+              style: TextStyle(color: Colors.white38, fontSize: 12, height: 1.5),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
+        ],
+      ),
+    );
+    final v = ctrl.text.trim();
+    ctrl.dispose();
+    if (ok != true || !mounted) return;
+    setState(() => _assrtToken = v);
+    await widget.repo.setSetting('assrt_token', v);
+  }
+
+  /// 异常 toString 自带「HttpException: 」这类前缀，用户只需要看人话部分。
+  static String _briefError(Object e) {
+    var s = e.toString();
+    final colon = s.indexOf(': ');
+    if (colon > 0 && colon <= 32) s = s.substring(colon + 2);
+    return s.length > 80 ? '${s.substring(0, 80)}…' : s;
+  }
+
+  // -------------------------------------------------------------------- UI
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.7,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 14, 16, 6),
+              child: Text('在线字幕',
+                  style: TextStyle(
+                      color: Colors.white, fontWeight: FontWeight.w600, fontSize: 15)),
+            ),
+            _searchRow(),
+            _sourceRow(),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                child: Text(_error!,
+                    style: const TextStyle(
+                        color: Color(0xFFFF6B6B), fontSize: 11.5, height: 1.4)),
+              ),
+            Expanded(child: _resultArea()),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _searchRow() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 2, 8, 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _input,
+              textInputAction: TextInputAction.search,
+              onSubmitted: (_) => _runSearch(),
+              style: const TextStyle(color: Colors.white, fontSize: 14),
+              decoration: const InputDecoration(
+                isDense: true,
+                hintText: '片名（英文原名命中率更高）',
+                hintStyle: TextStyle(color: Colors.white30, fontSize: 13),
+                contentPadding: EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: '搜索',
+            onPressed: _searching ? null : _runSearch,
+            icon: const Icon(Icons.search, color: Colors.white),
+          ),
+          // AI 译名：OpenSubtitles 索引是英文字段，中文片名搜不到时用大模型
+          // 翻译成英文原名重搜。等待中换转圈防连点（同 ai_screen 发送按钮的模式）
+          if (_translating)
+            const SizedBox(
+              width: 48,
+              height: 48,
+              child: Center(
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: Color(0xFF00CC36)),
+                ),
+              ),
+            )
+          else
+            IconButton(
+              tooltip: 'AI 译名：中文片名在 OpenSubtitles 搜不到时，用大模型翻译成英文原名重搜',
+              onPressed: _translate,
+              icon: const Icon(Icons.translate, color: Colors.white),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sourceRow() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 6, 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              _assrtToken.isEmpty
+                  ? 'OpenSubtitles · assrt 未配 token'
+                  : 'OpenSubtitles + assrt',
+              style: const TextStyle(color: Colors.white38, fontSize: 11),
+            ),
+          ),
+          IconButton(
+            tooltip: '配置 assrt token',
+            iconSize: 16,
+            visualDensity: VisualDensity.compact,
+            onPressed: _configureAssrtToken,
+            icon: const Icon(Icons.settings_outlined, color: Colors.white54),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _resultArea() {
+    if (_searching) {
+      return const Center(
+        child: SizedBox(
+          width: 24,
+          height: 24,
+          child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white54),
+        ),
+      );
+    }
+    if (_results.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 28),
+          child: Text(
+            _searched
+                ? '没搜到。中文片名在 OpenSubtitles 命中率低，试试「AI 译名」或配置 assrt token'
+                : '输入片名开始搜索',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white38, fontSize: 12.5, height: 1.6),
+          ),
+        ),
+      );
+    }
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
+      itemCount: _results.length,
+      itemBuilder: (context, i) => _resultTile(_results[i]),
+    );
+  }
+
+  /// 结果行：文件名/片名（白 14）+ 第二行小字元信息（白38 11）。
+  /// 点击即 pop 把结果传回主页面，下载在那边做（行内不留异步状态）。
+  Widget _resultTile(SubtitleResult r) {
+    return ListTile(
+      dense: true,
+      title: Text(
+        r.fileName.isEmpty ? '(未命名字幕) #${r.id}' : r.fileName,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(color: Colors.white, fontSize: 14),
+      ),
+      subtitle: Text(
+        _meta(r),
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(color: Colors.white38, fontSize: 11),
+      ),
+      onTap: () => Navigator.of(context).pop(r),
+    );
+  }
+
+  /// 第二行小字：来源 · 格式 · 语言 · 下载次数 · 评分 · 年份 · 字幕组，有啥拼啥。
+  static String _meta(SubtitleResult r) {
+    final rating = r.rating;
+    final year = r.year;
+    final extra = r.extra;
+    final parts = <String>[
+      r.provider == 'assrt' ? 'assrt' : 'OS',
+      r.format,
+      if (r.language.isNotEmpty) r.language,
+      if (r.provider == 'os') '${r.downloads} 次下载',
+      if (rating != null && rating > 0) '评分 ${rating.toStringAsFixed(1)}',
+      if (year != null && year.isNotEmpty) year,
+      if (extra != null && extra.isNotEmpty) extra,
+    ];
+    return parts.join(' · ');
+  }
 }

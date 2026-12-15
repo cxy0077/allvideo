@@ -62,6 +62,38 @@ class PlayMatch {
   final MatchConfidence confidence;
 }
 
+/// 「跨源选集并集」里的一个候选：某个源的某条目的第 [playIndex] 集。
+///
+/// 只存下标、不复制 [PlayEntry]：plays 是最终要交给播放器的同一份数据，
+/// 换源/换线路时按下标取即可（口径与 [PlayMatch.index] 一致）。
+class EpisodeCandidate {
+  const EpisodeCandidate({required this.entry, required this.playIndex});
+
+  final SourcedMedia entry;
+  final int playIndex;
+
+  String get label => entry.media.plays[playIndex].label;
+  String get url => entry.media.plays[playIndex].url;
+}
+
+/// 选集并集里的一行 = 「同一集」在所有源里的候选。
+class EpisodeRow {
+  const EpisodeRow({required this.label, required this.epNum, required this.candidates});
+
+  /// 展示名：取候选里最短的那个 —— 跨源同一集常写成 '第3集' / '03' /
+  /// '第03集 高清'，最短的一般最干净。
+  final String label;
+
+  /// 解析出的集数；纯名字的行（'正片'、'HD国语'）为 null。
+  final int? epNum;
+
+  /// 已按源名排序的候选，永远非空。
+  final List<EpisodeCandidate> candidates;
+
+  /// 有几个**不同的源**能提供这一集（同源的多条条目只算一个）。
+  int get sourceCount => candidates.map((c) => c.entry.source.id).toSet().length;
+}
+
 class Aggregator {
   Aggregator._();
 
@@ -235,6 +267,95 @@ class Aggregator {
     return const PlayMatch(0, MatchConfidence.none);
   }
 
+  /// 跨源选集并集：把一组候选里所有条目的 plays 摊平成「一集一行」，
+  /// 同一集在各源的地址并进同一行的 [EpisodeRow.candidates]。
+  ///
+  /// 【前提】调用方要先把 entries 的 plays 拉齐（搜索结果没带播放地址的条目
+  /// 先走 [ApiClient.detail]）。没拉齐的条目不会产出行 —— 本函数是**纯本地计算，
+  /// 绝不发网络**，也不做模糊匹配：认不出是同一集就各自成行，**绝不丢数据**。
+  ///
+  /// 匹配键：能从 label 解析出集数（`第3集` / `S01E05` / 纯数字 `03`）用
+  /// `'e:集数'`，否则用归一化 label `'n:...'`。于是 `第3集` 与 `03` 会并成一行，
+  /// `正片` 与 `HD国语` 不会（它们本来也没法确定是不是同一集）。
+  ///
+  /// 行序：解析得出集数的按集数升序在前，得不出集数的按首次出现顺序垫底。
+  static List<EpisodeRow> episodeUnion(SeriesHit hit) {
+    // 键 -> 行中间态。Map 保持插入序，firstSeen 再显式记一次，
+    // 排序时用它兜底，保证同样的输入永远得到同样的顺序（List.sort 不稳定）。
+    final rows = <String, _EpisodeRowBuilder>{};
+    var seq = 0;
+    for (final entry in hit.entries) {
+      final plays = entry.media.plays;
+      for (var i = 0; i < plays.length; i++) {
+        final label = plays[i].label;
+        final ep = _episodeNumberOf(label);
+        final key = ep != null ? 'e:$ep' : 'n:${_normLabel(label)}';
+        // putIfAbsent：seq 只在真正新建一行时才自增，firstSeen 就是行的出现序
+        final row = rows.putIfAbsent(key, () => _EpisodeRowBuilder(ep, seq++));
+        row.candidates.add(EpisodeCandidate(entry: entry, playIndex: i));
+      }
+    }
+
+    final builders = rows.values.toList()
+      ..sort((a, b) {
+        final ae = a.epNum;
+        final be = b.epNum;
+        if (ae != null && be != null) {
+          final c = ae.compareTo(be);
+          if (c != 0) return c;
+        } else if (ae != null) {
+          return -1;
+        } else if (be != null) {
+          return 1;
+        }
+        return a.firstSeen.compareTo(b.firstSeen);
+      });
+
+    final out = <EpisodeRow>[];
+    for (final b in builders) {
+      // 先排行内候选再取 label：并列最短时，取到的是排序最靠前那个源的写法，
+      // 结果与输入顺序无关。
+      b.candidates.sort(_compareCandidates);
+      out.add(EpisodeRow(
+        label: _shortestLabel(b.candidates),
+        epNum: b.epNum,
+        candidates: b.candidates,
+      ));
+    }
+    return out;
+  }
+
+  /// 归一化选集 label（[matchEpisode] 内部用的同一套规则，公开给 UI）：
+  /// 小写 + 抹掉空白与 `._-·:：,，()（）[]【】'"“”` 这类装饰符。
+  /// 选集搜索/本地去重用同一个口径，才不会和聚合层判定的「同一集」打架。
+  static String normPlayLabel(String s) => _normLabel(s);
+
+  /// 从选集 label 里取集数：先 [parseEpisode]（认 `第3集` / `S01E05` / `EP12`），
+  /// 再认纯数字 label —— CMS 的选集名很多就是 `01` / `12`，parseEpisode 不认。
+  static int? _episodeNumberOf(String label) {
+    final s = label.trim();
+    if (s.isEmpty) return null;
+    return parseEpisode(s)?.episode ?? int.tryParse(s);
+  }
+
+  /// 行标题取候选里最短的。candidates 至少有一个元素（行就是被候选创建的）。
+  static String _shortestLabel(List<EpisodeCandidate> cs) {
+    var best = cs.first.label;
+    for (final c in cs) {
+      if (c.label.length < best.length) best = c.label;
+    }
+    return best;
+  }
+
+  /// 行内候选按「源名 → 条目名 → 下标」排，同一源的多条条目也有确定顺序。
+  static int _compareCandidates(EpisodeCandidate a, EpisodeCandidate b) {
+    var c = a.entry.source.name.compareTo(b.entry.source.name);
+    if (c != 0) return c;
+    c = a.entry.media.title.compareTo(b.entry.media.title);
+    if (c != 0) return c;
+    return a.playIndex.compareTo(b.playIndex);
+  }
+
   /// toPlayerItems 用 '$title · $label' 拼多集条目的标题（api_source.dart），
   /// 这里取「 · 」后面那段作为当前线路 label。
   static String? _labelPart(String title) {
@@ -245,4 +366,17 @@ class Aggregator {
   static final _labelJunk = RegExp(r'''[\s._\-·:：,，()（）\[\]【】'"“”]+''');
 
   static String _normLabel(String s) => s.toLowerCase().replaceAll(_labelJunk, '');
+}
+
+/// [Aggregator.episodeUnion] 的中间态：一行还没排序的候选。
+/// 单独一个类而不是 record，是因为 candidates 要在遍历里边建边加。
+class _EpisodeRowBuilder {
+  _EpisodeRowBuilder(this.epNum, this.firstSeen);
+
+  final int? epNum;
+
+  /// 首次出现的序号，用来给「解析不出集数」的行一个稳定顺序。
+  final int firstSeen;
+
+  final List<EpisodeCandidate> candidates = [];
 }

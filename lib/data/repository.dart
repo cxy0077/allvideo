@@ -5,6 +5,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../core/database.dart';
 import '../core/format.dart';
+import '../core/search_history.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
 import 'm3u.dart';
@@ -480,6 +481,41 @@ class Repository {
   }
 
   Future<void> setBool(String key, bool value) => setSetting(key, value ? '1' : '0');
+
+  // ------------------------------------------------------------ 搜索历史
+
+  /// 搜索历史存 kv 里的一个 JSON 数组(最新在前,上限 20 条)。
+  /// 去重/截断的纯逻辑在 core/search_history.dart,这里只管读写。
+  static const _kSearchHistoryKey = 'search_history';
+  static const kSearchHistoryCap = 20;
+
+  Future<List<String>> searchHistory() async {
+    final raw = await getSetting(_kSearchHistoryKey);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) return decoded.map((e) => e.toString()).toList();
+    } catch (_) {
+      // 存坏了就当没有,不该让浏览页打不开
+    }
+    return const [];
+  }
+
+  Future<void> pushSearchHistory(String query) async {
+    final merged = mergeSearchHistory(
+      await searchHistory(),
+      query,
+      cap: kSearchHistoryCap,
+    );
+    await setSetting(_kSearchHistoryKey, jsonEncode(merged));
+  }
+
+  Future<void> removeSearchHistory(String query) async {
+    final next = removeSearchHistoryEntry(await searchHistory(), query);
+    await setSetting(_kSearchHistoryKey, jsonEncode(next));
+  }
+
+  Future<void> clearSearchHistory() => setSetting(_kSearchHistoryKey, '[]');
 
   Future<void> wipeAll() async {
     await Db.instance.wipe();

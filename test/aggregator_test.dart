@@ -196,4 +196,132 @@ void main() {
       expect(hits.first.source.id, 'a');
     });
   });
+
+  group('episodeUnion', () {
+    SeriesHit hitOf(List<SourcedMedia> entries) =>
+        SeriesHit(key: 'k', title: '某剧', entries: entries);
+
+    test('双源同集并成一行，行内候选按源名排序', () {
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(source: src('b', '源B'), media: um('2', '庆余年', const ['第01集', '第02集'])),
+        SourcedMedia(source: src('a', '源A'), media: um('1', '庆余年', const ['第01集', '第02集'])),
+      ]));
+      expect(rows, hasLength(2));
+      expect(rows[0].epNum, 1);
+      expect(rows[0].label, '第01集');
+      expect(rows[0].candidates, hasLength(2));
+      expect(rows[0].sourceCount, 2);
+      // 源A 排在源B 前面（输入顺序是反的）
+      expect(rows[0].candidates.first.entry.source.name, '源A');
+      expect(rows[0].candidates.first.label, '第01集');
+      expect(rows[0].candidates.first.url, 'https://v.test/1/0');
+      expect(rows[0].candidates.last.url, 'https://v.test/2/0');
+      expect(rows[1].epNum, 2);
+      expect(rows[1].candidates.last.url, 'https://v.test/2/1');
+    });
+
+    test("'第3集' 与 '03' 认出是同一集，行 label 取最短的", () {
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(source: src('a', '源A'), media: um('1', '某剧', const ['第3集'])),
+        SourcedMedia(source: src('b', '源B'), media: um('2', '某剧', const ['03'])),
+      ]));
+      expect(rows, hasLength(1));
+      expect(rows.single.epNum, 3);
+      expect(rows.single.candidates, hasLength(2));
+      expect(rows.single.label, '03');
+    });
+
+    test('乱序输入按 epNum 升序，没集数的按首次出现顺序垫底', () {
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(
+            source: src('a', '源A'),
+            media: um('1', '某剧', const ['第10集', '正片', '第2集', '预告'])),
+      ]));
+      expect(rows.map((e) => e.label).toList(), ['第2集', '第10集', '正片', '预告']);
+      expect(rows[0].epNum, 2);
+      expect(rows[1].epNum, 10);
+      expect(rows[2].epNum, isNull);
+      expect(rows[3].epNum, isNull);
+    });
+
+    test('电影：单 play 无集数，两边写法一致 → 一行两候选', () {
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(source: src('a', '源A'), media: um('1', '流浪地球', const ['正片'])),
+        SourcedMedia(source: src('b', '源B'), media: um('2', '流浪地球', const ['正片'])),
+      ]));
+      expect(rows, hasLength(1));
+      expect(rows.single.epNum, isNull);
+      expect(rows.single.label, '正片');
+      expect(rows.single.candidates, hasLength(2));
+      expect(rows.single.sourceCount, 2);
+    });
+
+    test('电影：单 play 写法不同（正片 / HD）→ 各自成行，不硬凑', () {
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(source: src('a', '源A'), media: um('1', '流浪地球', const ['正片'])),
+        SourcedMedia(source: src('b', '源B'), media: um('2', '流浪地球', const ['HD'])),
+      ]));
+      expect(rows, hasLength(2));
+      expect(rows.map((e) => e.label).toList(), ['正片', 'HD']);
+    });
+
+    test('对不上键的各自成行，一条都不丢', () {
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(source: src('a', '源A'), media: um('1', '某片', const ['正片'])),
+        SourcedMedia(source: src('b', '源B'), media: um('2', '某片', const ['HD国语', 'HD粤语'])),
+      ]));
+      expect(rows, hasLength(3));
+      expect(
+        rows.expand((r) => r.candidates.map((c) => c.url)).toSet(),
+        {'https://v.test/1/0', 'https://v.test/2/0', 'https://v.test/2/1'},
+      );
+    });
+
+    test('只差空白/大小写的名字仍算同一行', () {
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(source: src('a', '源A'), media: um('1', '某片', const ['HD 国语'])),
+        SourcedMedia(source: src('b', '源B'), media: um('2', '某片', const ['hd国语'])),
+      ]));
+      expect(rows, hasLength(1));
+      expect(rows.single.label, 'hd国语');
+      expect(rows.single.candidates, hasLength(2));
+    });
+
+    test('plays 还没拉齐的条目不产出行（本函数不发网络）', () {
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(source: src('a', '源A'), media: um('1', '某剧')),
+        SourcedMedia(source: src('b', '源B'), media: um('2', '某剧', const ['第01集'])),
+      ]));
+      expect(rows, hasLength(1));
+      expect(rows.single.candidates.single.entry.source.id, 'b');
+      expect(rows.single.candidates.single.playIndex, 0);
+    });
+
+    test('同源两条条目命中同一集时 sourceCount 只算 1', () {
+      final s = src('a', '源A');
+      final rows = Aggregator.episodeUnion(hitOf([
+        SourcedMedia(source: s, media: um('1', '某剧', const ['第01集'])),
+        SourcedMedia(source: s, media: um('2', '某剧 第01集', const ['第1集'])),
+      ]));
+      expect(rows, hasLength(1));
+      expect(rows.single.candidates, hasLength(2));
+      expect(rows.single.sourceCount, 1);
+      expect(rows.single.label, '第1集');
+    });
+
+    test('空 entries 返回空列表', () {
+      expect(
+        Aggregator.episodeUnion(SeriesHit(key: 'k', title: 't', entries: const [])),
+        isEmpty,
+      );
+    });
+  });
+
+  group('normPlayLabel', () {
+    test('与聚合层内部同一口径：小写 + 抹掉空白与装饰符', () {
+      expect(Aggregator.normPlayLabel('第 01 集'), Aggregator.normPlayLabel('第01集'));
+      expect(Aggregator.normPlayLabel('HD 国语'), 'hd国语');
+      expect(Aggregator.normPlayLabel('  正片·上  '), '正片上');
+    });
+  });
 }

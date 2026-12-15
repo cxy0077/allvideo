@@ -268,11 +268,11 @@ class LibraryState extends ChangeNotifier {
   int? _pendingTab;
 
   /// 网页 tab「找资源」：把提取到的剧名送去浏览页并请求切到那个 tab。
-  /// ShellScreen 消费 [_pendingTab]，BrowseScreen 消费 [_pendingBrowseQuery]，
+  /// ShellScreen 消费 [_pendingTab]，分类页消费 [_pendingBrowseQuery]，
   /// 各自取出即置空，保证只触发一次。
   void requestBrowseSearch(String query) {
     _pendingBrowseQuery = query;
-    _pendingTab = 1; // 底栏顺序：0 首页 / 1 浏览 / 2 网页 / 3 源 / 4 我的
+    _pendingTab = 1; // 底栏顺序：0 首页 / 1 分类 / 2 收藏 / 3 AI / 4 网页 / 5 我的
     notifyListeners();
   }
 

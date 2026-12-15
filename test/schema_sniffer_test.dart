@@ -142,6 +142,61 @@ void main() {
       expect(SchemaSniffer.parsePlays('随便一段话'), isEmpty);
       expect(SchemaSniffer.parsePlays(42), isEmpty);
     });
+
+    test('\$\$\$ 多线路：取有效地址最多的那一组', () {
+      final p = SchemaSniffer.parsePlays(
+        r'第01集$https://a.test/1.m3u8$$$第01集$https://b.test/1.m3u8#第02集$https://b.test/2.m3u8',
+      );
+      expect(p, hasLength(2));
+      expect(p.first.url, 'https://b.test/1.m3u8');
+      expect(p.last.label, '第02集');
+      // 修复前：'$$$第01集$https://b.test/...' 会整段粘在 a 线路最后一条 URL 后面
+      expect(p.first.url.contains(SchemaSniffer.lineSeparator), isFalse);
+    });
+
+    test('\$\$\$ 两组一样多时取靠前的主线路', () {
+      final p = SchemaSniffer.parsePlays(
+        r'第01集$https://a.test/1.m3u8$$$第01集$https://b.test/1.m3u8',
+      );
+      expect(p.single.url, 'https://a.test/1.m3u8');
+    });
+
+    test('\$\$\$ 与 | 同时出现：先按 \$\$\$ 拆组', () {
+      final p = SchemaSniffer.parsePlays(
+        r'第01集$https://a.test/1.m3u8#第02集$https://a.test/2.m3u8'
+        r'$$$第03集$https://b.test/3.m3u8|第04集$https://b.test/4.m3u8',
+      );
+      expect(p.map((e) => e.label).toList(), ['第01集', '第02集']);
+    });
+
+    test('\$\$\$ 各组都无效时退回 | 分组，结果里不残留分隔符', () {
+      final p = SchemaSniffer.parsePlays(r'x$y$$$z|https://ok.test/2.m3u8');
+      expect(p, hasLength(1));
+      expect(p.single.url, 'https://ok.test/2.m3u8');
+    });
+
+    test('数组元素里残留的 \$\$\$ 也会被截断（兜底）', () {
+      final p = SchemaSniffer.parsePlays(
+        [r'https://a.test/1.m3u8$$$第02集$https://b.test/2.m3u8'],
+      );
+      expect(p.single.url, 'https://a.test/1.m3u8');
+    });
+
+    test('兜底不变量：任何形态产出的 URL 都不含 \$\$\$', () {
+      const blobs = [
+        r'第01集$https://a.test/1.m3u8$$$第02集$https://b.test/2.m3u8',
+        r'https://a.test/1.m3u8$$$https://b.test/2.m3u8',
+        r'x$https://a.test/1.m3u8$$$junk|https://ok.test/2.m3u8',
+        r'第01集$https://a.test/1.m3u8#$$$第02集$https://b.test/2.m3u8',
+      ];
+      for (final b in blobs) {
+        final plays = SchemaSniffer.parsePlays(b);
+        expect(plays, isNotEmpty, reason: b);
+        for (final p in plays) {
+          expect(p.url.contains(SchemaSniffer.lineSeparator), isFalse, reason: b);
+        }
+      }
+    });
   });
 
   group('ApiSourceConfig', () {

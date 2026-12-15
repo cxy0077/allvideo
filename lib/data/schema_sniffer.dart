@@ -15,6 +15,11 @@ import '../core/json_path.dart';
 import '../models/api_source.dart';
 
 class SchemaSniffer {
+  /// 多线路分隔符。苹果CMS（maccms）标准：`vod_play_from`（线路名）和
+  /// `vod_play_url`（播放数据）的线路组之间都用 `$$$` 分隔，按位对应。
+  /// 抽成常量是因为 `cms.dart` 也要按它拆组，两边口径必须完全一致。
+  static const String lineSeparator = r'$$$';
+
   // 键名启发式。只认跨产品通用的命名习惯，不认某家私有的。
   static final _titleKeys = RegExp(r'(name|title|nm|bt|subject|heading)', caseSensitive: false);
   static final _idKeys = RegExp(r'(^|[_\-.])(id|code|key|no)([_\-.]|$)', caseSensitive: false);
@@ -226,9 +231,22 @@ class SchemaSniffer {
 
       // `第01集$http://a#第02集$http://b`
       if (s.contains('#') || s.contains(r'$')) {
-        // 苹果CMS 多线路形态：`线路1内容|线路2内容`。必须先把组拆开挑一组，
-        // 否则 '|' 会粘在前一组最后一条 URL 的尾巴上，产出坏地址。
-        // 组间取舍：谁解析出的有效地址多算谁（并列取靠前的，通常是主线路）。
+        // 苹果CMS 标准的多线路形态：`第01集$u1#第02集$u2$$$第01集$u3`。
+        // 必须先把 '$$$' 组拆开再逐组解析，否则 '$$$第01集$u3' 会粘在 u2 的
+        // 尾巴上，产出一条必然打不开的坏地址。
+        // 组间取舍与下面的 '|' 一致：谁解析出的有效地址多算谁，
+        // 并列时取靠前的那一组（通常是站点的主线路）。
+        if (s.contains(lineSeparator)) {
+          var best = const <PlayEntry>[];
+          for (final g in s.split(lineSeparator)) {
+            final entries = _parseHashGroup(g);
+            if (entries.length > best.length) best = entries;
+          }
+          if (best.isNotEmpty) return best;
+        }
+
+        // 另一派站点用 '|' 分组：`线路1内容|线路2内容`。同样必须先拆组，
+        // 否则 '|' 会粘在前一组最后一条 URL 的尾巴上。
         if (s.contains('|')) {
           var best = const <PlayEntry>[];
           for (final g in s.split('|')) {
@@ -241,7 +259,7 @@ class SchemaSniffer {
         if (out.isNotEmpty) return out;
       }
 
-      if (looksLikeUrl(s)) return [PlayEntry(label: '播放', url: s)];
+      if (looksLikeUrl(s)) return [PlayEntry(label: '播放', url: _cutLineSep(s))];
       return const [];
     }
 
@@ -250,13 +268,13 @@ class SchemaSniffer {
       for (var i = 0; i < v.length; i++) {
         final e = v[i];
         if (e is String && looksLikeUrl(e)) {
-          out.add(PlayEntry(label: '播放 ${i + 1}', url: e));
+          out.add(PlayEntry(label: '播放 ${i + 1}', url: _cutLineSep(e)));
         } else if (e is Map) {
           final m = _asStringKeyed(e);
           final url = _firstUrlMatching(m, _playKeys) ?? _firstUrlValue(m);
           final label = _readString(m, null, (k, val) => _titleKeys.hasMatch(k) && _isTitleish(val)) ??
               '播放 ${out.length + 1}';
-          if (url != null) out.add(PlayEntry(label: label, url: url));
+          if (url != null) out.add(PlayEntry(label: label, url: _cutLineSep(url)));
         }
       }
       return out;
@@ -273,8 +291,8 @@ class SchemaSniffer {
   }
 
   /// 解析一段用 `#` 分隔的播放串（可含 `标签$地址`）。
-  /// 从 [parsePlays] 的字符串分支拆出来，让 `线路1|线路2` 的多线路
-  /// 形态能先按组拆开再逐组解析。
+  /// 从 [parsePlays] 的字符串分支拆出来，让 `线路1$$$线路2` /
+  /// `线路1|线路2` 这两种多线路形态都能先按组拆开再逐组解析。
   static List<PlayEntry> _parseHashGroup(String s) {
     final out = <PlayEntry>[];
     for (final part in s.split('#')) {
@@ -283,15 +301,26 @@ class SchemaSniffer {
       final dollar = p.indexOf(r'$');
       if (dollar >= 0) {
         final label = p.substring(0, dollar).trim();
-        final url = p.substring(dollar + 1).trim();
+        final url = _cutLineSep(p.substring(dollar + 1).trim());
         if (looksLikeUrl(url)) {
           out.add(PlayEntry(label: label.isEmpty ? '播放 ${out.length + 1}' : label, url: url));
         }
       } else if (looksLikeUrl(p)) {
-        out.add(PlayEntry(label: '播放 ${out.length + 1}', url: p));
+        out.add(PlayEntry(label: '播放 ${out.length + 1}', url: _cutLineSep(p)));
       }
     }
     return out;
+  }
+
+  /// 把地址尾巴上残留的线路分隔符（`$$$`）截掉。
+  ///
+  /// 双保险：正常路径已经先按 [lineSeparator] 拆过组，走到这里的串一般不含
+  /// 它；但只要有「整串直接进来」或「先按 '|' 拆」的调用路径漏了一条，
+  /// 产出的 URL 就会带着 `$$$第02集$...` —— 播放器拿到的必然是一个 404 地址，
+  /// 而且用户看不出哪里错了。所以在每一个产出 URL 的地方统一过一遍。
+  static String _cutLineSep(String url) {
+    final i = url.indexOf(lineSeparator);
+    return i < 0 ? url : url.substring(0, i).trim();
   }
 
   // ------------------------------------------------------------ 小工具

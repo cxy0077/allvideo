@@ -11,16 +11,46 @@ import '../models/models.dart';
 import '../state/library_state.dart';
 import '../widgets/media_card.dart';
 
-class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+/// 片库页（底栏「收藏」tab）：本地媒体库的新家。
+///
+/// 首页改版成纯发现页（热榜）之后，原首页承担的库浏览能力整体搬到这里：
+/// 常驻搜索框、筛选 chips、分组 rail / 网格 / 列表三视图、离线缓存进度横幅。
+/// 默认落在「收藏」筛选 —— 这个 tab 的主视角是用户自己攒的片单。
+///
+/// 它是 IndexedStack 里的常驻页：State 活整个 App 生命周期，一次性副作用
+/// 只放 initState（帧后回调），搜索去抖 Timer 必须在 dispose 里取消。
+class FavoritesScreen extends StatefulWidget {
+  const FavoritesScreen({super.key});
 
   @override
-  State<HomeScreen> createState() => _HomeScreenState();
+  State<FavoritesScreen> createState() => _FavoritesScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _FavoritesScreenState extends State<FavoritesScreen> {
   final TextEditingController _search = TextEditingController();
   Timer? _debounce;
+
+  @override
+  void initState() {
+    super.initState();
+
+    // query 是全局态：若其它入口先写过搜索词，进页面时把输入框对齐，
+    // 否则框里是空的、列表却是筛过的，用户看不出也清不掉。
+    final q = LibraryState.of(context, listen: false).query;
+    if (q.isNotEmpty) _search.text = q;
+
+    // 默认选中「收藏」。必须放进帧后回调：setFilter 会 notifyListeners，
+    // initState 期间同步触发会让祖先 InheritedNotifier 在 build 中 setState，
+    // 直接命中 Flutter 断言。以「filter 仍是出厂默认 all」做门槛，
+    // 用户之后自己选的筛选不会被覆盖。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final state = LibraryState.of(context, listen: false);
+      if (state.filter == LibraryFilter.all) {
+        state.setFilter(LibraryFilter.favorite);
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -92,87 +122,100 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
-      // _LibraryBody 是唯一订阅 LibraryState 的节点，AppBar 不跟着重建。
+      // 两个子节点都是 const：搜索框 setState 时 body 子树整体跳过重建，
+      // LibraryState 的订阅只发生在 _FavoritesBody 一个点上，AppBar 不跟着闪。
       body: Column(
-        children: [
-          // 离线缓存进度条：有活动任务时才占位
-          ListenableBuilder(
-            listenable: DownloadManager.instance,
-            builder: (context, _) {
-              final active = DownloadManager.instance.active;
-              if (active.isEmpty) return const SizedBox.shrink();
-              final t = active.first;
-              return Container(
-                width: double.infinity,
-                color: kElevatedSurfaceColor,
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Row(
+        children: const [
+          _DownloadBanner(),
+          Expanded(child: _FavoritesBody()),
+        ],
+      ),
+    );
+  }
+}
+
+/// 离线缓存进度横幅：有活动任务时才占位。
+///
+/// 首页改版成发现页后不一定保留它，片库页必须有 —— 下载完成的条目
+/// 正是注册进这一页展示的库里，用户会盯着这里等它出现。
+class _DownloadBanner extends StatelessWidget {
+  const _DownloadBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: DownloadManager.instance,
+      builder: (context, _) {
+        final active = DownloadManager.instance.active;
+        if (active.isEmpty) return const SizedBox.shrink();
+        final t = active.first;
+        return Container(
+          width: double.infinity,
+          color: kElevatedSurfaceColor,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  value: t.total > 0 ? t.ratio : null,
+                  color: const Color(0xFF00CC36),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        value: t.total > 0 ? t.ratio : null,
-                        color: const Color(0xFF00CC36),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(t.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(color: Colors.white, fontSize: 12)),
-                          Text(
-                            t.total > 0
-                                ? '缓存中 ${_mb(t.received)} / ${_mb(t.total)}'
-                                : '缓存中 ${_mb(t.received)}',
-                            style: const TextStyle(color: Colors.white38, fontSize: 11),
-                          ),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: '取消',
-                      visualDensity: VisualDensity.compact,
-                      iconSize: 16,
-                      icon: const Icon(Icons.close, color: Colors.white54),
-                      onPressed: () => DownloadManager.instance.cancel(t.url),
+                    Text(t.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white, fontSize: 12)),
+                    Text(
+                      t.total > 0
+                          ? '缓存中 ${_mb(t.received)} / ${_mb(t.total)}'
+                          : '缓存中 ${_mb(t.received)}',
+                      style: const TextStyle(color: Colors.white38, fontSize: 11),
                     ),
                   ],
                 ),
-              );
-            },
+              ),
+              IconButton(
+                tooltip: '取消',
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                icon: const Icon(Icons.close, color: Colors.white54),
+                onPressed: () => DownloadManager.instance.cancel(t.url),
+              ),
+            ],
           ),
-          const Expanded(child: _LibraryBody()),
-        ],
-      ),
+        );
+      },
     );
   }
 
   static String _mb(int bytes) => '${(bytes / 1048576).toStringAsFixed(1)} MB';
 }
 
-class _LibraryBody extends StatelessWidget {
-  const _LibraryBody();
+/// 唯一订阅 LibraryState 的节点：库变了只重建正文，AppBar（搜索框）不参与。
+class _FavoritesBody extends StatelessWidget {
+  const _FavoritesBody();
 
   @override
-  Widget build(BuildContext context) =>
-      _LibraryContent(state: LibraryState.of(context));
+  Widget build(BuildContext context) => _LibraryView(state: LibraryState.of(context));
 }
 
-class _LibraryContent extends StatefulWidget {
-  const _LibraryContent({required this.state});
+class _LibraryView extends StatefulWidget {
+  const _LibraryView({required this.state});
   final LibraryState state;
 
   @override
-  State<_LibraryContent> createState() => _LibraryContentState();
+  State<_LibraryView> createState() => _LibraryViewState();
 }
 
-class _LibraryContentState extends State<_LibraryContent> {
+class _LibraryViewState extends State<_LibraryView> {
   bool _gridView = true;
   bool _grouped = true;
 
@@ -269,14 +312,7 @@ class _LibraryContentState extends State<_LibraryContent> {
         ),
 
         if (visible.isEmpty)
-          const SliverFillRemaining(
-            hasScrollBody: false,
-            child: EmptyState(
-              icon: Icons.search_off,
-              title: '没有匹配的条目',
-              hint: '换个筛选条件或搜索词试试',
-            ),
-          )
+          SliverFillRemaining(hasScrollBody: false, child: _emptyFor(state))
         else if (_grouped)
           // 爱奇艺式横向 rail：一部剧一条，点「更多」进该组的完整列表
           ..._railSlivers(state)
@@ -319,6 +355,41 @@ class _LibraryContentState extends State<_LibraryContent> {
     );
   }
 
+  /// 空状态分层：「搜索没命中」和「这个筛选视角本来就空」是两回事，
+  /// 后者要告诉用户怎么让它有东西，而不是甩一句「没有匹配」。
+  static EmptyState _emptyFor(LibraryState state) {
+    if (state.query.trim().isNotEmpty) {
+      return const EmptyState(
+        icon: Icons.search_off,
+        title: '没有匹配的条目',
+        hint: '换个筛选条件或搜索词试试',
+      );
+    }
+    return switch (state.filter) {
+      LibraryFilter.favorite => const EmptyState(
+          icon: Icons.favorite_border,
+          title: '还没有收藏',
+          hint: '长按条目、或在播放页点 ♥ 就能收藏，\n收藏的剧会一直留在这里。',
+        ),
+      LibraryFilter.history => const EmptyState(
+          icon: Icons.history,
+          title: '还没有播放记录',
+          hint: '随便播一条，看过的就会出现在这里，\n方便下次接着看。',
+        ),
+      LibraryFilter.unwatched => const EmptyState(
+          icon: Icons.check_circle_outline,
+          title: '没有未看的条目',
+          hint: '库里每条都开过场了，\n去「全部」或「最近播放」里挑一条接着看。',
+        ),
+      // filter=all 且没搜索词时 visible 不可能为空（库非空），纯兜底
+      LibraryFilter.all => const EmptyState(
+          icon: Icons.inbox_outlined,
+          title: '没有匹配的条目',
+          hint: '换个筛选条件或搜索词试试',
+        ),
+    };
+  }
+
   List<Widget> _railSlivers(LibraryState state) {
     final groups = state.seriesGroups;
     // 最近看过的剧排前面，没看过的按剧名垫后
@@ -339,7 +410,7 @@ class _LibraryContentState extends State<_LibraryContent> {
             title: k,
             subtitle: _groupSubtitle(groups[k]!),
             onMore: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(builder: (_) => GroupItemsScreen(title: k)),
+              MaterialPageRoute<void>(builder: (_) => _GroupScreen(title: k)),
             ),
           ),
         ),
@@ -547,8 +618,8 @@ class _HeroBanner extends StatelessWidget {
 ///
 /// 只拿组名、每次 build 从 LibraryState 现场取条目 —— 传快照列表的话，
 /// 在这个页里收藏/删除/清进度都不会刷新，是个冻住的页面。
-class GroupItemsScreen extends StatelessWidget {
-  const GroupItemsScreen({super.key, required this.title});
+class _GroupScreen extends StatelessWidget {
+  const _GroupScreen({required this.title});
 
   final String title;
 
@@ -589,9 +660,10 @@ class _FilterBar extends StatelessWidget {
   const _FilterBar({required this.state});
   final LibraryState state;
 
+  // 「收藏」排第一：片库页的默认视角就是自己攒的片单（Map 字面量保持插入序）
   static const _filters = <LibraryFilter, String>{
-    LibraryFilter.all: '全部',
     LibraryFilter.favorite: '收藏',
+    LibraryFilter.all: '全部',
     LibraryFilter.history: '最近播放',
     LibraryFilter.unwatched: '未看',
   };
