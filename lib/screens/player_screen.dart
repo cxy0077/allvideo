@@ -1664,7 +1664,7 @@ class _OnlineSubtitleSheetState extends State<_OnlineSubtitleSheet> {
   }
 
   /// AI 译名：OpenSubtitles 的全文索引建在英文字段上，中文片名几乎搜不到；
-  /// 用用户配置的大模型（llm_* kv，空回落 LlmDefaults，读法与 ai_screen 一致）
+  /// 用用户配置的大模型（llm_* kv,空回落 LlmDefaults）
   /// 把当前搜索词翻成英文通行名，填回搜索框并自动重搜。
   Future<void> _translate() async {
     final q = _input.text.trim();
@@ -1828,7 +1828,7 @@ class _OnlineSubtitleSheetState extends State<_OnlineSubtitleSheet> {
             icon: const Icon(Icons.search, color: Colors.white),
           ),
           // AI 译名：OpenSubtitles 索引是英文字段，中文片名搜不到时用大模型
-          // 翻译成英文原名重搜。等待中换转圈防连点（同 ai_screen 发送按钮的模式）
+          // 翻译成英文原名重搜。等待中换转圈防连点（转圈防连点的同款模式）
           if (_translating)
             const SizedBox(
               width: 48,

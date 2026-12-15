@@ -53,17 +53,23 @@ jobs:
               return h
 
           secret = os.environ['GATE_SECRET']
-          week = int(time.time() // 604800)
+          # 周锚点必须与 lib/core/gate.dart 的 _kWeekAnchorMs 一致:
+          # 北京时间周一 00:00 换周,与本 workflow 的 cron(周一 00:05)对齐
+          ANCHOR_MS = 316800000
+          week = (int(time.time() * 1000) - ANCHOR_MS) // 604800000
           code = str((fnv1a('%s|%d' % (secret, week)) ^ fnv1a('%d|%s' % (week, secret))) % 1000000).zfill(6)
 
-          start = time.strftime('%Y-%m-%d %H:%M', time.gmtime(week * 604800))
-          end = time.strftime('%Y-%m-%d %H:%M', time.gmtime((week + 1) * 604800))
+          # 北京时间(UTC+8)展示周起止
+          def bj(ts):
+              return time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts + 8 * 3600))
+          start = bj(ANCHOR_MS // 1000 + week * 604800)
+          end = bj(ANCHOR_MS // 1000 + (week + 1) * 604800)
           body = (
               'AllVideo 每周验证码\n\n'
               '**%s**\n\n'
-              '有效周(UTC):%s ~ %s\n\n'
-              '换周过渡期:上一周的验证码也可用。\n\n'
-              '在 App 启动页输入即可,一次验证管用 7 天。' % (code, start, end)
+              '有效期(北京时间):%s ~ %s\n\n'
+              '新码下发的瞬间旧码即作废(周一 00:00);\n'
+              '在 App 启动页输入,一次验证管到本周末。' % (code, start, end)
           )
           sent = []
 

@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
 
-import '../core/llm_defaults.dart';
+import '../core/nav.dart' show pickAndAddLocalVideos;
 import '../core/theme.dart';
-import '../data/llm_mapper.dart';
 import '../screens/api_log_screen.dart';
 import '../screens/sources_screen.dart';
 import '../state/library_state.dart';
@@ -63,6 +62,16 @@ class _SettingsBody extends StatelessWidget {
         _SectionLabel('视频源'),
         _Card(
           children: [
+            // 「添加本地视频」从收藏页右上角的小图标升级成显式入口(用户要求优化):
+            // 这里一排动作区放「加本地视频」,管理类的留在「源管理」。
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              leading: const Icon(Icons.video_file_outlined, color: Colors.white54),
+              title: const Text('添加本地视频', style: _titleStyle),
+              subtitle: const Text('选手机里的视频文件直接加进片库播放', style: _subtitleStyle),
+              onTap: () => pickAndAddLocalVideos(context),
+            ),
+            const Divider(height: 1, color: Colors.white10),
             // 6 tab 改版后「源」不再是底栏一级 tab,管理入口收进「我的」;
             // API 源的增删改在「分类」tab 右上角 tune 按钮里也有一份(搜索场景就近管理)。
             ListTile(
@@ -107,7 +116,9 @@ class _SettingsBody extends StatelessWidget {
               leading: const Icon(Icons.delete_forever, color: Color(0xFFFF6B6B)),
               title: const Text('清除全部数据',
                   style: TextStyle(color: Color(0xFFFF6B6B), fontSize: 15)),
-              subtitle: const Text('删掉所有源、条目、收藏和观看进度', style: _subtitleStyle),
+              // 保留源:重新攒一套源很麻烦,条目/进度/收藏是可再生数据
+              subtitle: const Text('删掉所有条目、收藏和观看进度(保留已配置的源)',
+                  style: _subtitleStyle),
               onTap: () => _confirmWipe(context),
             ),
           ],
@@ -126,15 +137,6 @@ class _SettingsBody extends StatelessWidget {
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(builder: (_) => const ApiLogScreen()),
               ),
-            ),
-            const Divider(height: 1, color: Colors.white10),
-            ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-              leading: const Icon(Icons.auto_awesome_outlined, color: Colors.white54),
-              title: const Text('大模型映射（可选）', style: _titleStyle),
-              subtitle: const Text('填你自己的接口 / 密钥 / 模型，源配置里就能一键猜字段路径',
-                  style: _subtitleStyle),
-              onTap: () => _llmConfig(context),
             ),
           ],
         ),
@@ -162,99 +164,6 @@ class _SettingsBody extends StatelessWidget {
     );
   }
 
-  /// 大模型映射的配置项，存本地 kv 表。密钥只落在这台设备的数据库里，
-  /// 不进仓库、不进安装包。
-  Future<void> _llmConfig(BuildContext context) async {
-    final state = LibraryState.of(context, listen: false);
-    final storedEndpoint = (await state.repository.getSetting('llm_endpoint') ?? '').trim();
-    final storedKey = (await state.repository.getSetting('llm_key') ?? '').trim();
-    final storedModel = (await state.repository.getSetting('llm_model') ?? '').trim();
-
-    // 对话框显示「当前生效值」：kv 填过用 kv，没填回落到编译内置值
-    final endpoint = TextEditingController(
-        text: storedEndpoint.isNotEmpty ? storedEndpoint : LlmDefaults.endpoint);
-    final key = TextEditingController(text: storedKey.isNotEmpty ? storedKey : LlmDefaults.apiKey);
-    final model = TextEditingController(text: storedModel.isNotEmpty ? storedModel : LlmDefaults.model);
-    var proto = LlmMapper.parseProtocol(await state.repository.getSetting('llm_protocol'));
-
-    if (!context.mounted) return;
-
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
-          backgroundColor: kElevatedSurfaceColor,
-          title: const Text('大模型映射'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButtonFormField<LlmProtocol>(
-                value: proto,
-                dropdownColor: kElevatedSurfaceColor,
-                style: const TextStyle(color: Colors.white, fontSize: 14),
-                decoration: const InputDecoration(labelText: '协议'),
-                items: const [
-                  DropdownMenuItem(value: LlmProtocol.auto, child: Text('自动（按地址判断）')),
-                  DropdownMenuItem(value: LlmProtocol.openai, child: Text('OpenAI 兼容')),
-                  DropdownMenuItem(value: LlmProtocol.anthropic, child: Text('Anthropic 兼容')),
-                ],
-                onChanged: (v) => setDialogState(() => proto = v ?? LlmProtocol.auto),
-              ),
-              const SizedBox(height: 10),
-              TextFormField(
-                controller: endpoint,
-                style: const TextStyle(color: Colors.white),
-                keyboardType: TextInputType.url,
-                decoration: const InputDecoration(
-                  hintText: '接口地址',
-                  helperText: 'OpenAI 填 …/chat/completions；Anthropic 填 base url，App 自己拼 /v1/messages',
-                  helperMaxLines: 2,
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextFormField(
-                controller: key,
-                obscureText: true,
-                style: const TextStyle(color: Colors.white),
-                decoration: const InputDecoration(
-                  hintText: 'API Key',
-                  helperText: '只存本机数据库，不进源码和安装包',
-                  helperMaxLines: 2,
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextFormField(
-                controller: model,
-                style: const TextStyle(color: Colors.white),
-                decoration: const InputDecoration(hintText: '模型名'),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
-          ],
-        ),
-      ),
-    );
-
-    // 先取值再 dispose
-    final e = endpoint.text.trim();
-    final k = key.text.trim();
-    final m = model.text.trim();
-    final p = proto;
-    endpoint.dispose();
-    key.dispose();
-    model.dispose();
-
-    if (ok != true) return;
-    await state.repository.setSetting('llm_endpoint', e);
-    await state.repository.setSetting('llm_key', k);
-    await state.repository.setSetting('llm_model', m);
-    await state.repository.setSetting('llm_protocol', LlmMapper.protocolKey(p));
-  }
-
   Future<void> _confirmWipe(BuildContext context) async {
     final messenger = ScaffoldMessenger.of(context);
     final ok = await showDialog<bool>(
@@ -263,7 +172,7 @@ class _SettingsBody extends StatelessWidget {
         shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
         backgroundColor: kElevatedSurfaceColor,
         title: const Text('清除全部数据？'),
-        content: const Text('所有源、条目、收藏和观看进度都会被删除，无法恢复。',
+        content: const Text('所有条目、收藏和观看进度都会被删除,已配置的源保留。无法恢复。',
             style: TextStyle(color: Colors.white54, height: 1.6)),
         actions: [
           TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
@@ -276,8 +185,8 @@ class _SettingsBody extends StatelessWidget {
       ),
     );
     if (ok != true) return;
-    await state.wipeAll();
-    messenger.showSnackBar(const SnackBar(content: Text('已清空')));
+    await state.wipeLibrary();
+    messenger.showSnackBar(const SnackBar(content: Text('已清空(源保留)')));
   }
 }
 

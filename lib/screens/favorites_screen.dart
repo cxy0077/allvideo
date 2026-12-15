@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../core/episode.dart';
@@ -59,19 +58,8 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     super.dispose();
   }
 
-  Future<void> _pickLocalFiles() async {
-    final state = LibraryState.of(context, listen: false);
-    final result = await FilePicker.platform.pickFiles(type: FileType.video, allowMultiple: true);
-    if (result == null || !mounted) return;
-
-    final paths = result.files.map((f) => f.path).whereType<String>().toList();
-    if (paths.isEmpty) return;
-
-    final n = await state.repository.addLocalFiles(paths);
-    await state.reloadItems();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已加入 $n 个文件')));
-  }
+  // 选文件入库的逻辑统一在 core/nav.dart 的 pickAndAddLocalVideos,
+  // 本页(AppBar 图标、FAB、空态按钮)全部走它。
 
   @override
   Widget build(BuildContext context) {
@@ -118,7 +106,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
           IconButton(
             tooltip: '添加本地视频文件',
             icon: const Icon(Icons.add_circle_outline),
-            onPressed: _pickLocalFiles,
+            onPressed: () => pickAndAddLocalVideos(context),
           ),
         ],
       ),
@@ -129,6 +117,14 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
           _DownloadBanner(),
           Expanded(child: _FavoritesBody()),
         ],
+      ),
+      // 「添加本地视频」从右上角小图标升级为 FAB:片库页加本地视频
+      // 是高频主操作,一进页面就该看得见,不用记图标含义。
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () => pickAndAddLocalVideos(context),
+        tooltip: '添加本地视频文件',
+        icon: const Icon(Icons.video_file_outlined),
+        label: const Text('本地视频'),
       ),
     );
   }
@@ -231,9 +227,9 @@ class _LibraryViewState extends State<_LibraryView> {
       return EmptyState(
         icon: Icons.movie_creation_outlined,
         title: '库里还是空的',
-        hint: '去「源」页面导入一个 M3U 播放列表，\n或者点右上角把本地视频文件加进来。\n\n所有数据只存在这台设备上。',
+        hint: '点右下角「本地视频」把手机里的视频加进来，\n或在「分类」页导入订阅添加在线源。\n\n所有数据只存在这台设备上。',
         action: FilledButton.icon(
-          onPressed: _pickLocalFiles,
+          onPressed: () => pickAndAddLocalVideos(context),
           icon: const Icon(Icons.folder_open, size: 18),
           label: const Text('添加本地文件'),
         ),
@@ -242,8 +238,9 @@ class _LibraryViewState extends State<_LibraryView> {
 
     final visible = state.visible;
     final continueList = state.continueWatching;
-    final showContinue =
-        continueList.isNotEmpty && state.filter == LibraryFilter.all && state.query.isEmpty;
+    // 「全部」筛选已移除,继续观看区不再挂在它名下 —— 无搜索词就显示
+    // (收藏/最近播放两个视图都当页头内容,语义都是「接着上次的看」)
+    final showContinue = continueList.isNotEmpty && state.query.isEmpty;
 
     return CustomScrollView(
       slivers: [
@@ -456,19 +453,6 @@ class _LibraryViewState extends State<_LibraryView> {
     return s;
   }
 
-  Future<void> _pickLocalFiles() async {
-    final state = widget.state;
-    final result = await FilePicker.platform.pickFiles(type: FileType.video, allowMultiple: true);
-    if (result == null || !mounted) return;
-
-    final paths = result.files.map((f) => f.path).whereType<String>().toList();
-    if (paths.isEmpty) return;
-
-    final n = await state.repository.addLocalFiles(paths);
-    await state.reloadItems();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已加入 $n 个文件')));
-  }
 }
 
 /// rail 头：左竖条 + 标题 + 副标题 + 更多。爱奇艺首页内容区的标准样式。
@@ -660,12 +644,12 @@ class _FilterBar extends StatelessWidget {
   const _FilterBar({required this.state});
   final LibraryState state;
 
-  // 「收藏」排第一：片库页的默认视角就是自己攒的片单（Map 字面量保持插入序）
+  // 「收藏」排第一：片库页的默认视角就是自己攒的片单（Map 字面量保持插入序）。
+  // 「未看」「全部」按用户要求移除(2026-12-15):筛选只留 收藏/最近播放。
+  // 枚举值保留(空态 switch 仍要穷尽枚举),只是不再露出入口。
   static const _filters = <LibraryFilter, String>{
     LibraryFilter.favorite: '收藏',
-    LibraryFilter.all: '全部',
     LibraryFilter.history: '最近播放',
-    LibraryFilter.unwatched: '未看',
   };
 
   @override

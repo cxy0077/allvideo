@@ -836,16 +836,16 @@ class _BrowseScreenState extends State<BrowseScreen> {
   }
 
   /// 两个视图共用的「还没有 API 源」空态。
+  /// 入口只剩订阅导入(手动「添加 API 源」表单按用户要求移除)。
   Widget _noSourceEmpty() {
     return EmptyState(
       icon: Icons.cloud_outlined,
       title: '还没有 API 源',
-      hint: 'API 源 = 一个返回 JSON 的搜索接口。\n'
-          '填接口地址和搜索路径模板，App 会自动把返回内容\n映射成统一的列表，顶栏下拉框可以随时切源。',
+      hint: '用右上角按钮导入一份 TVBox 订阅即可\n(粘贴订阅地址或整段 JSON 配置),\nApp 会把里面的 JSON 点播源批量加进来。',
       action: FilledButton.icon(
-        onPressed: () => _editSource(null),
-        icon: const Icon(Icons.add, size: 18),
-        label: const Text('添加 API 源'),
+        onPressed: _importSubscription,
+        icon: const Icon(Icons.playlist_add, size: 18),
+        label: const Text('导入订阅'),
       ),
     );
   }
@@ -1204,11 +1204,8 @@ class _BrowseScreenState extends State<BrowseScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
-              leading: const Icon(Icons.add),
-              title: const Text('添加 API 源'),
-              onTap: () => Navigator.of(ctx).pop('add'),
-            ),
+            // 手动「添加 API 源」入口按用户要求移除,加源统一走订阅导入;
+            // 逐个编辑/删除仍在下面的列表里。
             ListTile(
               leading: const Icon(Icons.playlist_add_outlined),
               title: const Text('导入订阅（TVBox 格式）'),
@@ -1254,9 +1251,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
     );
 
     if (action == null || !mounted) return;
-    if (action == 'add') {
-      await _editSource(null);
-    } else if (action == 'sub') {
+    if (action == 'sub') {
       await _importSubscription();
     } else if (action.startsWith('edit:')) {
       final id = action.substring(5);

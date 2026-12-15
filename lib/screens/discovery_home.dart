@@ -436,29 +436,7 @@ class _TrendingCard extends StatelessWidget {
                     aspectRatio: 2 / 3,
                     child: poster == null
                         ? PosterFallback(title: item.title)
-                        : Image.network(
-                            poster,
-                            // doubanio 图片 CDN 有防盗链：不带 Referer 直接 418，
-                            // 这个头必须传，别删。
-                            headers: TrendingClient.posterHeaders,
-                            fit: BoxFit.cover,
-                            // 海报拉不到是常态（防盗链失效 / 图床挂），必须兜底不红叉
-                            errorBuilder: (_, __, ___) => PosterFallback(title: item.title),
-                            loadingBuilder: (context, child, progress) {
-                              if (progress == null) return child;
-                              return const ColoredBox(
-                                color: Color(0xFF1B1B22),
-                                child: Center(
-                                  child: SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2, color: Colors.white24),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
+                        : _DoubanPoster(url: poster, title: item.title),
                   ),
                 ),
                 Positioned(top: 5, left: 5, child: _RankBadge(rank: displayRank)),
@@ -513,6 +491,61 @@ class _RankBadge extends StatelessWidget {
           color: top3 ? Colors.black : Colors.white,
         ),
       ),
+    );
+  }
+}
+
+/// 豆瓣海报两段式加载:
+/// 第一段直连 doubanio(带 Referer+浏览器 UA 过防盗链);
+/// 失败说明手机网络到 doubanio 的路不通(部分运营商网络会这样),
+/// 第二段换 wsrv.nl 公共图片代理 —— 由它的服务器代取图,不受本地网络限制;
+/// 再失败才落 PosterFallback 首字色块。
+/// errorBuilder 里推进阶段必须在帧后回调做,build 中同步 setState 会炸。
+class _DoubanPoster extends StatefulWidget {
+  const _DoubanPoster({required this.url, required this.title});
+
+  final String url;
+  final String title;
+
+  @override
+  State<_DoubanPoster> createState() => _DoubanPosterState();
+}
+
+class _DoubanPosterState extends State<_DoubanPoster> {
+  /// 0 = 直连带防盗链头;1 = wsrv.nl 代理;>=2 = 兜底色块
+  int _stage = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    if (_stage >= 2) return PosterFallback(title: widget.title);
+    final url = _stage == 0
+        ? widget.url
+        : 'https://wsrv.nl/?url=' + Uri.encodeComponent(widget.url);
+    return Image.network(
+      url,
+      // 代理段不需要防盗链头:wsrv.nl 服务器去取图,Referer 是它自己的
+      headers: _stage == 0 ? TrendingClient.posterHeaders : const {},
+      fit: BoxFit.cover,
+      errorBuilder: (_, __, ___) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) setState(() => _stage++);
+        });
+        // 本帧先兜底,下一帧换成代理地址重试
+        return PosterFallback(title: widget.title);
+      },
+      loadingBuilder: (context, child, progress) {
+        if (progress == null) return child;
+        return const ColoredBox(
+          color: Color(0xFF1B1B22),
+          child: Center(
+            child: SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white24),
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -517,8 +517,15 @@ class Repository {
 
   Future<void> clearSearchHistory() => setSetting(_kSearchHistoryKey, '[]');
 
-  Future<void> wipeAll() async {
-    await Db.instance.wipe();
+  /// 「清除全部数据」的当前口径:删条目(连带进度/收藏)和可再生成的缓存,
+  /// 【源不动】—— 重新攒一套源的成本远高于重新拉条目。
+  Future<void> wipeLibrary() async {
+    final db = await _db;
+    // 外键 CASCADE 只在删 sources 时生效;直接删 items 即可带走全部条目
+    await db.delete('items');
+    await db.delete('kv',
+        where: 'k = ? OR k = ?',
+        whereArgs: ['search_history', 'trending_cache_v1']);
   }
 
   static const _kDefaultUa =

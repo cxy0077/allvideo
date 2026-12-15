@@ -255,10 +255,11 @@ class LibraryState extends ChangeNotifier {
     await repository.setSetting('resume_threshold', seconds.toString());
   }
 
-  Future<void> wipeAll() async {
-    await repository.wipeAll();
-    _items = const [];
-    _sources = const [];
+  /// 清空媒体库但【保留源】—— 用户改的口径:重新配一套源麻烦,
+  /// 条目/进度/收藏可以再拉回来。搜索历史/热榜缓存一并清掉。
+  Future<void> wipeLibrary() async {
+    await repository.wipeLibrary();
+    _items = await repository.items();
     notifyListeners();
   }
 

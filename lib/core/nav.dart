@@ -1,3 +1,4 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -6,6 +7,25 @@ import '../models/models.dart';
 import '../screens/player_screen.dart';
 import '../state/library_state.dart';
 import 'share_link.dart' show webPlayerShareLinkProbed;
+
+/// 选本地视频文件并入库 —— 片库页的 FAB 和「我的」页入口共用同一份逻辑,
+/// 两处各自实现会越改越歪(进度提示/入库/刷新的细节容易不同步)。
+Future<void> pickAndAddLocalVideos(BuildContext context) async {
+  final state = LibraryState.of(context, listen: false);
+  final messenger = ScaffoldMessenger.of(context);
+  final result = await FilePicker.platform.pickFiles(
+    type: FileType.video,
+    allowMultiple: true,
+  );
+  if (result == null || !context.mounted) return;
+
+  final paths = result.files.map((f) => f.path).whereType<String>().toList();
+  if (paths.isEmpty) return;
+  final n = await state.repository.addLocalFiles(paths);
+  await state.reloadItems();
+  if (!context.mounted) return;
+  messenger.showSnackBar(SnackBar(content: Text('已加入 $n 个本地视频')));
+}
 
 /// 进入播放页，返回后自动把库里的进度刷新一遍。
 ///

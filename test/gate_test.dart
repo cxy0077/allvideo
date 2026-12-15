@@ -15,11 +15,11 @@ void main() {
       expect(Gate.codeForWeek(3000), isNot(Gate.codeForWeek(2999)));
     });
 
-    test('verify 接受当周与上周(换周宽限),拒绝其它', () {
+    test('verify 只认当周:新码下发瞬间旧码作废', () {
       final now = Gate.weekIndex();
       expect(Gate.verify(Gate.codeForWeek(now)), isTrue);
-      expect(Gate.verify(Gate.codeForWeek(now - 1)), isTrue);
-      expect(Gate.verify(Gate.codeForWeek(now - 2)), isFalse);
+      // 用户明确要求:上周/下周的码一律无效
+      expect(Gate.verify(Gate.codeForWeek(now - 1)), isFalse);
       expect(Gate.verify(Gate.codeForWeek(now + 1)), isFalse);
     });
 
@@ -31,13 +31,26 @@ void main() {
       expect(Gate.verify(' 12345 6 '), isFalse);
     });
 
-    test('weekIndex 单调递增且与绝对周对齐', () {
-      final t0 = DateTime.fromMillisecondsSinceEpoch(604800000 * 5, isUtc: true);
-      final t1 = DateTime.fromMillisecondsSinceEpoch(604800000 * 5 + 604799000, isUtc: true);
-      final t2 = DateTime.fromMillisecondsSinceEpoch(604800000 * 6, isUtc: true);
-      expect(Gate.weekIndex(t0), 5);
-      expect(Gate.weekIndex(t1), 5);
-      expect(Gate.weekIndex(t2), 6);
+    test('weekIndex 周界 = 北京时间周一 00:00(UTC 周日 16:00)', () {
+      // 2026-12-13 是周日;16:00 UTC = 北京周一 00:00,前后应差一周
+      final before = DateTime.utc(2026, 12, 13, 15, 59);
+      final at = DateTime.utc(2026, 12, 13, 16, 0);
+      final after = DateTime.utc(2026, 12, 13, 16, 1);
+      final wBefore = Gate.weekIndex(before);
+      expect(Gate.weekIndex(at), wBefore + 1);
+      expect(Gate.weekIndex(after), wBefore + 1);
+      // 周内任意两天同一周
+      expect(Gate.weekIndex(DateTime.utc(2026, 12, 15)), wBefore + 1);
+      expect(Gate.weekIndex(DateTime.utc(2026, 12, 19, 15, 59)), wBefore + 1);
+    });
+
+    test('weekEndMs = 锚点 + (周+1)*一周,验证状态到周末为止', () {
+      final w = Gate.weekIndex();
+      expect(Gate.weekEndMs(w), 316800000 + (w + 1) * 604800000);
+      // 放行截止永远在未来且不超过 7 天
+      final now = DateTime.now().millisecondsSinceEpoch;
+      expect(Gate.weekEndMs(), greaterThan(now));
+      expect(Gate.weekEndMs() - now, lessThanOrEqualTo(604800000));
     });
   });
 }
