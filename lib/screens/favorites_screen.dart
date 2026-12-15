@@ -366,12 +366,13 @@ class _LibraryViewState extends State<_LibraryView> {
       LibraryFilter.favorite => const EmptyState(
           icon: Icons.favorite_border,
           title: '还没有收藏',
-          hint: '长按条目、或在播放页点 ♥ 就能收藏，\n收藏的剧会一直留在这里。',
+          hint: '长按条目、或在播放页点 ♥ 就能收藏，\n收藏的剧会一直留在这里。\n刚加入的本地视频在「最近」里。',
         ),
+      // 「最近」已从「最近播放」改义:播过 + 新加的都按时间排 —— 语义变了,空态文案跟着变
       LibraryFilter.history => const EmptyState(
           icon: Icons.history,
-          title: '还没有播放记录',
-          hint: '随便播一条，看过的就会出现在这里，\n方便下次接着看。',
+          title: '还没有内容',
+          hint: '点右下角「本地视频」加文件，\n或在「分类」页搜片，\n看过的和刚加的都会出现在这里。',
         ),
       LibraryFilter.unwatched => const EmptyState(
           icon: Icons.check_circle_outline,
@@ -649,7 +650,7 @@ class _FilterBar extends StatelessWidget {
   // 枚举值保留(空态 switch 仍要穷尽枚举),只是不再露出入口。
   static const _filters = <LibraryFilter, String>{
     LibraryFilter.favorite: '收藏',
-    LibraryFilter.history: '最近播放',
+    LibraryFilter.history: '最近',
   };
 
   @override

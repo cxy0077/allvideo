@@ -48,7 +48,10 @@ class LibraryState extends ChangeNotifier {
         it = it.where((e) => e.favorite);
         break;
       case LibraryFilter.history:
-        it = it.where((e) => e.lastPlayedAt != null);
+        // 「最近」= 播过的 + 新加的都算,不做过滤只靠下面的时间排序
+        // (lastPlayedAt ?? addedAt 倒序)。原语义(仅 lastPlayedAt!=null)会让
+        // 新添加的本地视频在 收藏/最近 两个视图里都不可见 —— 用户去掉
+        // 「全部」筛选后就没有能看见它们的地方了。
         break;
       case LibraryFilter.unwatched:
         it = it.where((e) => e.progressMs == 0);
