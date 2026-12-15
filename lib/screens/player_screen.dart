@@ -957,7 +957,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             for (final r in rates)
               ListTile(
                 dense: true,
-                title: Text('${r}×',
+                title: Text('$r×',
                     style: TextStyle(
                       color: r == _rate ? const Color(0xFF00CC36) : Colors.white,
                       fontWeight: r == _rate ? FontWeight.w600 : FontWeight.normal,

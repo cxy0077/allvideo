@@ -97,7 +97,7 @@ HlsPlaylist? parseHlsPlaylist(String text, {String? baseUrl}) {
     // 非注释行 = 上一个 STREAM-INF 的档位地址(主列表),
     // 或分片地址(媒体列表,这里不收集)。
     if (pendingAttrs != null) {
-      final v = _parseStreamInf(pendingAttrs!, line, baseUrl);
+      final v = _parseStreamInf(pendingAttrs, line, baseUrl);
       if (v != null) variants.add(v);
       pendingAttrs = null;
     }

@@ -312,7 +312,7 @@ void main() {
       const item = CmsItem(
         id: 1,
         name: '坏组',
-        playFrom: 'bad$$$good',
+        playFrom: r'bad$$$good',
         playUrl: r'第01集$not-a-url$$$第01集$https://b.test/1.m3u8',
       );
       expect(item.lines, hasLength(1));

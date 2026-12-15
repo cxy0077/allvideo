@@ -685,7 +685,6 @@ class _BrowseScreenState extends State<BrowseScreen> {
     if (!mounted || gen != _catGen) return; // 期间切了分类/源：本轮作废
 
     final failed = <String>[];
-    var added = 0; // 过滤后真正并入的条数
     var rawCount = 0; // 各源返回的原始条数（判断「空轮」用它，见下）
     for (final e in results) {
       final s = e.key;
@@ -702,7 +701,6 @@ class _BrowseScreenState extends State<BrowseScreen> {
       for (final it in items) {
         _catItems.add(it);
         _catSourceOf[it] = s;
-        added++;
       }
     }
 
@@ -1264,6 +1262,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
       final id = action.substring(5);
       await _editSource(_source(id));
     }
+    if (!mounted) return; // 上面几个流程都带 await,回来先确认页面还在
     await LibraryState.of(context, listen: false).reloadSources();
     if (mounted) setState(() {});
   }
