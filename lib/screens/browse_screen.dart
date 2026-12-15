@@ -1304,15 +1304,23 @@ class _BrowseScreenState extends State<BrowseScreen> {
     input.dispose();
     if (ok != true || !mounted || text.isEmpty) return;
 
-    messenger.showSnackBar(const SnackBar(content: Text('正在拉取订阅…')));
+    // 30s:fetchRaw 有 25s 整体超时,期间这条常驻(会被 hideCurrentSnackBar 主动关)
+    messenger.showSnackBar(const SnackBar(
+      content: Text('正在拉取订阅…'),
+      duration: Duration(seconds: 30),
+    ));
     var raw = text;
     if (!text.startsWith('{') && !text.startsWith('[')) {
       final fetched = await ApiClient.fetchRaw(text);
       if (!mounted) return;
       messenger.hideCurrentSnackBar();
       if (fetched == null) {
-        messenger.showSnackBar(
-            const SnackBar(content: Text('订阅地址拉取失败：检查网络或地址')));
+        // 6s 自动消失 + 可操作的自查路径:连续重试会排队刷屏,别只给一句模糊的"失败"
+        messenger.showSnackBar(const SnackBar(
+          content: Text('订阅地址拉取失败(超时/无响应)。先用手机浏览器打开这个地址试试:'
+              '浏览器也打不开就是地址失效或被网络拦截,和 App 无关'),
+          duration: Duration(seconds: 6),
+        ));
         return;
       }
       raw = fetched;

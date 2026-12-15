@@ -87,9 +87,12 @@ class ApiClient {
   /// 取完整响应文本，用于「智能映射」喂大模型、订阅导入等需要全文的场景。
   /// 注意不能返回 [ApiLog] 用的截断副本 —— TVBox 配置动辄超过 20KB，
   /// 截断的 JSON 解析必然失败。失败返回 null。
+  ///
+  /// 整体超时 25s：_fetch 只有「连接」超时，慢响应体会把调用方无限挂住
+  /// （订阅拉取卡住表现为 SnackBar 一直转圈不结束）。
   static Future<String?> fetchRaw(String url) async {
     try {
-      final f = await _fetch(url);
+      final f = await _fetch(url).timeout(const Duration(seconds: 25));
       return f.text;
     } catch (_) {
       return null;

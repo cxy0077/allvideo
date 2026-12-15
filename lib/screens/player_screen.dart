@@ -147,6 +147,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   ///    不存在的属性 mpv 只会静默忽略，不会抛。
   /// 2. force-seekable：部分 HTTP 直链不声明 Range 支持，mpv 判为不可
   ///    seek，快进/快退点了毫无反应；强制可 seek 后靠解复用缓存跳转。
+  /// 3. user-agent：mpv 默认 UA 是 "libmpv …"，相当一部分 CDN 直接 403
+  ///    （搜索接口和播放 CDN 不是一个服务器：搜索能出结果、播放全挂，
+  ///    十有八九就是它）。统一伪装成浏览器 UA。
   Future<void> _tuneMpv() async {
     final platform = _player.platform;
     if (platform is! NativePlayer) return;
@@ -154,6 +157,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       await platform.setProperty('load-unsafe-playlist', 'yes');
       await platform.setProperty('load-unsafe-playlists', 'yes');
       await platform.setProperty('force-seekable', 'yes');
+      await platform.setProperty(
+          'user-agent',
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+          '(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36');
     } catch (_) {
       // 设置失败不挡播放，最多维持 mpv 默认行为。
     }
