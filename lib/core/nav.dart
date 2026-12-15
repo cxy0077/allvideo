@@ -18,6 +18,19 @@ Future<void> openPlayer(BuildContext context, List<MediaItem> items, int index) 
   await LibraryState.of(context, listen: false).reloadItems();
 }
 
+/// 把播放地址变成「浏览器打开即看」的分享链接：
+/// - HLS(m3u8):包进 hls-js 官方 demo 页，任何浏览器都能直接播；
+/// - mp4 等直链：原样分享，浏览器原生能播/能下载。
+/// 纯链接拼装，不上传、不经过任何自己的服务 —— 打开网页是对方浏览器
+/// 直连原视频源，和你转发原始地址效果一致，只是解决了浏览器不认 m3u8 的问题。
+String webPlayerShareLink(String url) {
+  final u = url.trim();
+  if (u.contains('.m3u8')) {
+    return 'https://hls-js.netlify.app/demo/?src=' + Uri.encodeComponent(u);
+  }
+  return u;
+}
+
 /// 长按条目弹出的操作菜单。
 Future<void> showItemActions(BuildContext context, MediaItem item) async {
   final state = LibraryState.of(context, listen: false);
@@ -80,6 +93,13 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
             onTap: () => Navigator.of(ctx).pop(_ItemAction.copy),
           ),
           ListTile(
+            leading: const Icon(Icons.ios_share),
+            title: const Text('分享网页播放链接'),
+            subtitle: const Text('复制一个浏览器打开即看的链接',
+                style: TextStyle(fontSize: 12, color: Colors.white38)),
+            onTap: () => Navigator.of(ctx).pop(_ItemAction.shareWeb),
+          ),
+          ListTile(
             leading: const Icon(Icons.delete_outline, color: Color(0xFFFF6B6B)),
             title: const Text('从库里移除', style: TextStyle(color: Color(0xFFFF6B6B))),
             onTap: () => Navigator.of(ctx).pop(_ItemAction.remove),
@@ -116,6 +136,10 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
   } else if (action == _ItemAction.copy) {
     await Clipboard.setData(ClipboardData(text: item.mediaUrl));
     messenger.showSnackBar(const SnackBar(content: Text('地址已复制')));
+  } else if (action == _ItemAction.shareWeb) {
+    await Clipboard.setData(ClipboardData(text: webPlayerShareLink(item.mediaUrl)));
+    messenger.showSnackBar(
+        const SnackBar(content: Text('链接已复制，发给任何人，浏览器打开即看')));
   } else if (action == _ItemAction.remove) {
     // 缓存条目连文件一起删，别留孤儿文件占空间
     if (isCache) {
@@ -127,4 +151,4 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
   }
 }
 
-enum _ItemAction { fav, clear, copy, remove, download, cancelDownload, deleteCache }
+enum _ItemAction { fav, clear, copy, shareWeb, remove, download, cancelDownload, deleteCache }
