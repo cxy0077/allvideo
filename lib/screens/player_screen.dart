@@ -247,6 +247,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       await _player.setSubtitleTrack(SubtitleTrack.no());
     }
 
+    // 一批采集站 CDN 除 UA 外还校验 Referer(瞬间 403 型报错的一大来源):
+    // 播放前把 mpv 的 referrer 设成「该条目所属源站的地址」。属性对
+    // 随后 loadfile 的文件生效;非 API 来源(本地/直播)不动它。
+    await _applySourceReferer(item.sourceId);
+
     await _repo.markPlaying(item.id);
     _restartSaveTimer();
     _scheduleHide();
@@ -1273,6 +1278,32 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (b != null) '带宽 ${(b ~/ 100000) / 10} Mbps',
     ];
     return parts.join(' · ');
+  }
+
+  /// 把 mpv 的 referrer 设成条目所属源站的 origin。
+  ///
+  /// 为什么:不少 CDN 的防盗链是「UA + Referer」两道关,UA 已在 _tuneMpv
+  /// 全局伪装;Referer 用源站自己的地址最可能过(同域流直接命中,第三方
+  /// CDN 一般也接受任意非空 Referer)。失败静默 —— 拿不准时宁可不设,
+  /// 不能因为这一步把播放流程卡死。
+  Future<void> _applySourceReferer(String? sourceId) async {
+    if (sourceId == null) return;
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+    Source? src;
+    for (final s in _apiSources) {
+      if (s.id == sourceId) {
+        src = s;
+        break;
+      }
+    }
+    if (src == null) return;
+    try {
+      final origin = Uri.parse(src.location).origin;
+      await platform.setProperty('referrer', origin);
+    } catch (_) {
+      // location 不是合法 URL / NativePlayer 属性不支持:忽略
+    }
   }
 
   /// 执行切档：重开选中档位的地址，位置和播放态手动带过去。
