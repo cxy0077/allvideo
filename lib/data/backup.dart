@@ -1,0 +1,120 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+
+import '../models/api_source.dart';
+import '../models/models.dart';
+
+/// 源备份:把配好的源导出成一个 JSON 文件,重装 App 后导入它一键恢复。
+///
+/// 为什么需要:库(SQLite)在 App 私有目录,卸载/重装即清空,手动攒的源
+/// 全丢;备份文件放在公共存储(下载目录)或用户自己留存的地方,是跨重装
+/// 唯一可靠的携带方式。文件里只有源的配置(名称/地址/接口模板),
+/// 不含条目、进度、收藏。
+class BackupSource {
+  const BackupSource({
+    required this.name,
+    required this.kind,
+    required this.location,
+    this.configJson,
+  });
+
+  final String name;
+
+  /// SourceKind 的 name(api / m3u / folder)。folder 恢复时跳过(路径是设备相关的)。
+  final String kind;
+  final String location;
+  final String? configJson;
+
+  Map<String, Object?> toJson() => {
+        'name': name,
+        'kind': kind,
+        'location': location,
+        'config': configJson,
+      };
+
+  factory BackupSource.fromJson(Map m) => BackupSource(
+        name: (m['name'] ?? '').toString(),
+        kind: (m['kind'] ?? SourceKind.api.name).toString(),
+        location: (m['location'] ?? '').toString(),
+        configJson: m['config'] as String?,
+      );
+}
+
+class SourceBackup {
+  SourceBackup._();
+
+  /// 格式标记:导入时靠它区分「AllVideo 源备份」和 TVBox 订阅。
+  static const marker = 'allvideo-sources-backup';
+
+  static String encode(List<Source> sources) =>
+      const JsonEncoder.withIndent('  ').convert({
+        'app': marker,
+        'version': 1,
+        'exported_at': DateTime.now().toIso8601String(),
+        'sources': [
+          for (final s in sources)
+            BackupSource(
+              name: s.name,
+              kind: s.kind.name,
+              location: s.location,
+              configJson: s.configJson,
+            ).toJson(),
+        ],
+      });
+
+  /// 不是本格式(比如 TVBox 订阅)返回 null,调用方转其它导入流程。
+  static List<BackupSource>? tryDecode(String text) {
+    try {
+      final m = jsonDecode(text);
+      if (m is! Map || m['app'] != marker) return null;
+      final list = m['sources'];
+      if (list is! List) return null;
+      return [for (final e in list) if (e is Map) BackupSource.fromJson(e)];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 让用户挑一个本地备份文件。
+  /// Android 走 SAF,withData 直接拿字节 —— 绕过 scoped storage 下
+  /// 「SAF 路径不是 POSIX 路径、File 读不了」的坑;桌面端有真实路径走 File。
+  static Future<String?> pickBackupText() async {
+    try {
+      final r = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['json', 'txt'],
+        withData: true,
+      );
+      if (r == null || r.files.isEmpty) return null;
+      final f = r.files.first;
+      if (f.bytes != null) return utf8.decode(f.bytes!, allowMalformed: true);
+      final p = f.path;
+      if (p == null) return null;
+      return await File(p).readAsString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 试着落盘:桌面端是原生保存对话框;Android 是 SAF 创建文档。
+  /// 返回写入成功的路径;用户取消或平台不支持(写不了 SAF 路径)返回 null,
+  /// 调用方回落到剪贴板。
+  static Future<String?> saveToDisk(String json) async {
+    try {
+      final path = await FilePicker.platform.saveFile(
+        dialogOptions: const SaveDialogOptions(
+          fileName: 'allvideo-sources-backup.json',
+          allowedExtensions: ['json'],
+        ),
+      );
+      if (path == null) return null;
+      final out = path.toLowerCase().endsWith('.json') ? path : '$path.json';
+      await File(out).writeAsString(json);
+      return out;
+    } catch (_) {
+      return null;
+    }
+  }
+}

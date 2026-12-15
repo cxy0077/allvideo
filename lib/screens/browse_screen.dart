@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../core/episode.dart';
 import '../core/llm_defaults.dart';
@@ -8,6 +9,7 @@ import '../core/nav.dart';
 import '../core/theme.dart';
 import '../data/aggregator.dart';
 import '../data/api_client.dart';
+import '../data/backup.dart';
 import '../data/cms.dart';
 import '../data/llm_mapper.dart';
 import '../data/quality.dart';
@@ -1213,6 +1215,20 @@ class _BrowseScreenState extends State<BrowseScreen> {
                   style: TextStyle(fontSize: 11, color: Colors.white38)),
               onTap: () => Navigator.of(ctx).pop('sub'),
             ),
+            ListTile(
+              leading: const Icon(Icons.upload_file_outlined),
+              title: const Text('从备份文件恢复源'),
+              subtitle: const Text('选之前导出的 allvideo-sources-backup.json，重装后一键找回',
+                  style: TextStyle(fontSize: 11, color: Colors.white38)),
+              onTap: () => Navigator.of(ctx).pop('restore'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.save_alt),
+              title: const Text('导出源备份'),
+              subtitle: const Text('把当前所有源存成一个文件；卸载重装不丢源',
+                  style: TextStyle(fontSize: 11, color: Colors.white38)),
+              onTap: () => Navigator.of(ctx).pop('export'),
+            ),
             const Divider(height: 1),
             if (sources.isEmpty)
               const Padding(
@@ -1253,6 +1269,10 @@ class _BrowseScreenState extends State<BrowseScreen> {
     if (action == null || !mounted) return;
     if (action == 'sub') {
       await _importSubscription();
+    } else if (action == 'restore') {
+      await _restoreBackup();
+    } else if (action == 'export') {
+      await _exportBackup();
     } else if (action.startsWith('edit:')) {
       final id = action.substring(5);
       await _editSource(_source(id));
@@ -1262,13 +1282,108 @@ class _BrowseScreenState extends State<BrowseScreen> {
     if (mounted) setState(() {});
   }
 
-  /// 订阅导入：粘贴 TVBox 风格的订阅地址（或整段 JSON）→ 解析出
-  /// type=1 的 JSON 站点 → 批量入库。只做格式互操作，App 不内置
-  /// 也不推荐任何订阅来源。
-  Future<void> _importSubscription() async {
+  /// 导出源备份:落盘优先(保存对话框/SAF),平台不支持就回落剪贴板 ——
+  /// 备份这件事必须「一定有产出」,否则用户重装后照样两眼一抹黑。
+  Future<void> _exportBackup() async {
     final state = LibraryState.of(context, listen: false);
     final messenger = ScaffoldMessenger.of(context);
-    final input = TextEditingController();
+    // folder 源的路径是设备相关的,备份了也恢复不了,直接排除
+    final sources = state.sources.where((s) => s.kind != SourceKind.folder).toList();
+    if (sources.isEmpty) {
+      messenger.showSnackBar(const SnackBar(content: Text('还没有可备份的源')));
+      return;
+    }
+    final json = SourceBackup.encode(sources);
+    final path = await SourceBackup.saveToDisk(json);
+    if (!mounted) return;
+    if (path != null) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('已备份 ${sources.length} 个源到:\n$path'),
+        duration: const Duration(seconds: 8),
+      ));
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: json));
+    if (!mounted) return;
+    messenger.showSnackBar(const SnackBar(
+      content: Text('这台系统不让 App 选保存位置,备份已复制到剪贴板:'
+          '粘贴到备忘录/文件里存好,重装后粘回「导入订阅」框即可恢复'),
+      duration: Duration(seconds: 10),
+    ));
+  }
+
+  /// 从备份文件恢复源。读出来不是本 App 的备份格式时,
+  /// 当作 TVBox 订阅转给 [_importSubscription](预填进粘贴框)。
+  Future<void> _restoreBackup() async {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(const SnackBar(
+      content: Text('读取文件…'),
+      duration: Duration(seconds: 15),
+    ));
+    final text = await SourceBackup.pickBackupText();
+    messenger.hideCurrentSnackBar();
+    if (!mounted) return;
+    final t = text?.trim() ?? '';
+    if (t.isEmpty) return; // 用户取消选择
+
+    final list = SourceBackup.tryDecode(t);
+    if (list == null) {
+      messenger.showSnackBar(const SnackBar(
+        content: Text('不是 AllVideo 备份文件,转入订阅导入流程'),
+        duration: Duration(seconds: 3),
+      ));
+      await _importSubscription(preset: t);
+      return;
+    }
+
+    final state = LibraryState.of(context, listen: false);
+    var api = 0;
+    var m3u = 0;
+    var skipped = 0;
+    final existing = state.sources.map((s) => s.location).toSet();
+    for (final b in list) {
+      if (b.location.isEmpty || existing.contains(b.location)) {
+        skipped++;
+        continue;
+      }
+      if (b.kind == SourceKind.api.name) {
+        await state.addApiSource(
+          name: b.name,
+          baseUrl: b.location,
+          config: ApiSourceConfig.decode(b.configJson),
+        );
+        api++;
+      } else if (b.kind == SourceKind.m3u.name) {
+        final r = await state.importUrl(b.name, b.location);
+        if (r.ok) {
+          m3u++;
+        } else {
+          skipped++;
+        }
+      } else {
+        skipped++;
+      }
+    }
+    await state.reloadSources();
+    if (!mounted) return;
+    setState(() {
+      _clearSearchResults();
+      _resetCat();
+    });
+    messenger.showSnackBar(SnackBar(
+      content: Text('恢复完成:$api 个 API 源、$m3u 个播放列表'
+          '${skipped > 0 ? ';$skipped 个跳过(已存在/文件夹源/拉取失败)' : ''}'),
+      duration: const Duration(seconds: 6),
+    ));
+  }
+
+  /// 订阅导入：粘贴 TVBox 风格的订阅地址（或整段 JSON）→ 解析出
+  /// type=1 的 JSON 站点 → 批量入库。只做格式互操作，App 不内置
+  /// 也不推荐任何订阅来源。[preset] 给「备份文件格式不对转进来」预填用。
+  Future<void> _importSubscription({String? preset}) async {
+    final state = LibraryState.of(context, listen: false);
+    final messenger = ScaffoldMessenger.of(context);
+    final input = TextEditingController(text: preset);
 
     final ok = await showDialog<bool>(
       context: context,
