@@ -2,8 +2,9 @@ name: iOS 版
 
 # 手动触发：Actions 页 → 本 workflow → Run workflow。
 #
-# 产物是【未签名 IPA】（flutter build ipa --no-codesign）——CI 上没有 Apple
-# 开发者证书，这是无账号能做到的极限。装到 iPhone 的两条路：
+# 产物是【未签名 IPA】：build ios --no-codesign 出 Runner.app 后手工套
+# Payload/ 打包（flutter build ipa --no-codesign 不导出 IPA，别用）。
+# CI 上没有 Apple 开发者证书，这是无账号能做到的极限。装到 iPhone 的两条路：
 #   1. 侧载（免费）：Sideloadly / AltStore 用你自己的免费 Apple ID 签这个 IPA
 #      装进手机，免费签 7 天过期要重签（个人自用够用的常规玩法）；
 #   2. 有付费开发者账号：本地 clone 后打开 ios/ 用 Xcode 选自己的 Team 出包，
@@ -34,12 +35,24 @@ jobs:
           PLATFORMS: ios
 
       - name: 构建（不签名）
-        run: flutter build ipa --release --no-codesign
+        # 注意:不能用 `flutter build ipa --no-codesign` —— 那条命令跳过签名时
+        # 连 IPA 导出一起跳过,只留 .xcarchive,upload 会找不到 *.ipa。
+        # 正确姿势:build ios 出未签名 Runner.app,自己套 Payload/ 打成 IPA;
+        # Sideloadly/AltStore 侧载时会用你的 Apple ID 整体重签,未签名不影响。
+        run: flutter build ios --release --no-codesign
+
+      - name: 打包未签名 IPA
+        run: |
+          cd build/ios/iphoneos
+          mkdir -p Payload
+          cp -R Runner.app Payload/
+          zip -r -y -q allvideo-ios-unsigned.ipa Payload
+          ls -lh allvideo-ios-unsigned.ipa
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: allvideo-ios-unsigned
-          path: build/ios/ipa/*.ipa
+          path: build/ios/iphoneos/allvideo-ios-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
