@@ -121,7 +121,15 @@ class TrendingClient {
   TrendingClient._();
 
   /// doubanio 图片 CDN 的防盗链:UI 的 Image.network(headers:) 必须带上,否则 418。
-  static const Map<String, String> posterHeaders = {'Referer': 'https://m.douban.com/'};
+  /// 海报请求头。doubanio CDN 防盗链实测（2026-12-15）两道关都要过：
+  /// 1) 缺 Referer → 418；2) UA 不是浏览器（Dart/空 UA）→ 403。
+  /// Flutter 的 Image.network 默认发 'Dart/x (dart:io)' UA，会被第二道关拦死，
+  /// 所以这里必须显式带浏览器 UA —— 两个头缺一不可，别删。
+  static const Map<String, String> posterHeaders = {
+    'Referer': 'https://m.douban.com/',
+    'User-Agent':
+        'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36',
+  };
 
   /// 缓存 kv 键。带 v1 版本号:结构变了直接换键,老数据自然作废。
   static const String cacheKey = 'trending_cache_v1';

@@ -222,7 +222,9 @@ void main() {
     });
   });
 
-  test('posterHeaders 带 Referer(doubanio CDN 防盗链,缺了 418)', () {
+  test('posterHeaders 带 Referer 和浏览器 UA(doubanio CDN 两道防盗链关)', () {
     expect(TrendingClient.posterHeaders['Referer'], 'https://m.douban.com/');
+    // 缺 Referer → 418;UA 是 Dart/空 → 403;两个头缺一不可
+    expect(TrendingClient.posterHeaders['User-Agent'], contains('Mozilla/5.0'));
   });
 }
