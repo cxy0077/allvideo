@@ -1,0 +1,50 @@
+name: macOS 桌面版
+
+# 手动触发：Actions 页 → 本 workflow → Run workflow。
+# 不挂在 push 上，理由同 windows-build.yml：桌面构建慢，没必要每次推代码陪跑。
+#
+# 产物是 ad-hoc 签名的 .app（Flutter macOS 模板默认 Manual + "-" 签名，
+# 不需要 Apple 开发者账号）。首次打开会被 Gatekeeper 拦：
+#   右键 → 打开，或终端执行 xattr -cr /Applications/allvideo.app
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 构建 macOS 桌面版
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # 只生成 macos 平台工程；setup.sh 的 Android 补丁全部带存在性守卫会跳过，
+      # macOS 补丁段会重写 Release.entitlements（加 network.client，
+      # 否则沙盒会把所有网络请求静默拦死）。
+      - name: 初始化工程
+        run: bash tool/setup.sh
+        env:
+          PLATFORMS: macos
+
+      - name: 构建
+        run: flutter build macos --release
+
+      - name: 打包 .app
+        run: |
+          cd build/macos/Build/Products/Release
+          zip -r -y -q allvideo-macos.zip *.app
+          ls -lh allvideo-macos.zip
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: allvideo-macos
+          path: build/macos/Build/Products/Release/allvideo-macos.zip
+          if-no-files-found: error
+          retention-days: 30

@@ -18,7 +18,7 @@ import '../widgets/media_card.dart';
 /// - 唯一注入物是右下角一个与页面无关的「🎬 找资源」悬浮角标；
 /// - 仅在用户主动点击时读取一次页面标题 / <video> 地址 / 资源记录里的
 ///   m3u8、mp4，全部只在本地使用（聚合搜索 / 直接播放），不上传任何数据；
-/// - webview_flutter 没有 Windows / Linux 实现，桌面端此页为占位
+/// - webview_flutter 没有 Windows / Linux / macOS 实现，桌面端此页为占位
 ///   （controller 不构造，避免 initState 即抛把整个 tab 打成 ErrorWidget）。
 class WebScreen extends StatefulWidget {
   /// IndexedStack 会一直保活所有 tab。非当前 tab 时必须把返回键交还系统，
@@ -34,7 +34,10 @@ class WebScreen extends StatefulWidget {
 class _WebScreenState extends State<WebScreen> {
   final TextEditingController _url = TextEditingController();
 
-  static bool get _supported => !Platform.isWindows && !Platform.isLinux;
+  // webview_flutter 只有 Android / iOS(/Web) 实现,三个桌面平台都要排除,
+  // 否则 macOS 上构造 controller 会直接抛 UnimplementedError
+  static bool get _supported =>
+      !Platform.isWindows && !Platform.isLinux && !Platform.isMacOS;
 
   WebViewController? _controller;
   bool _loading = false;

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # 把仓库补齐成一个能直接 `flutter build apk` 的工程。
 #
-# 平台目录（android/ ios/ windows/）不入 git —— 它们完全由 Flutter 版本决定，
+# 平台目录（android/ ios/ windows/ macos/）不入 git —— 它们完全由 Flutter 版本决定，
 # 入库只会带来无休止的 merge 冲突。每次需要时重新生成就行。
 #
 # 用法：
 #   bash tool/setup.sh              # 生成 android + windows
 #   PLATFORMS=android bash tool/setup.sh
+#   PLATFORMS=macos bash tool/setup.sh   # macos-build.yml 用
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -15,11 +16,11 @@ PROJECT_NAME="allvideo"
 ORG="com.allvideo"
 PLATFORMS="${PLATFORMS:-android,windows}"
 
-echo "==> [1/4] 备份 lib/（flutter create 有可能覆盖 lib/main.dart）"
+echo "==> [1/5] 备份 lib/（flutter create 有可能覆盖 lib/main.dart）"
 rm -rf lib.bak
 cp -r lib lib.bak
 
-echo "==> [2/4] 生成平台工程：$PLATFORMS"
+echo "==> [2/5] 生成平台工程：$PLATFORMS"
 flutter create . \
   --project-name "$PROJECT_NAME" \
   --org "$ORG" \
@@ -37,7 +38,7 @@ if [[ -f test/widget_test.dart ]]; then
   echo "    - 删掉模板生成的 test/widget_test.dart"
 fi
 
-echo "==> [3/4] 打 Android 补丁"
+echo "==> [3/5] 打 Android 补丁"
 
 MANIFEST="android/app/src/main/AndroidManifest.xml"
 if [[ -f "$MANIFEST" ]]; then
@@ -189,7 +190,34 @@ GROOVY
   echo "    + $SETTINGS_GRADLE: beforeProject compileSdk -> 36 (Groovy)"
 fi
 
-echo "==> [4/4] flutter pub get"
+echo "==> [4/5] 打 macOS 补丁"
+
+# macOS 沙盒:Flutter 模板生成的 Release.entitlements 只有 app-sandbox,
+# 没有 network.client —— Release 构建里所有 HTTP(搜索/播放/热榜)都会被
+# 沙盒静默拦死,是 macOS 桌面版最阴的坑。这里整份重写成已知良好的内容:
+# network.client(联网) + files.user-selected.read-write(file_picker 选本地视频)。
+# DebugProfile.entitlements 模板自带 network.client,不用动。
+if [[ -d macos/Runner ]]; then
+  cat > macos/Runner/Release.entitlements <<'ENTITLEMENTS'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+</dict>
+</plist>
+ENTITLEMENTS
+  echo "    * Release.entitlements: +network.client +files.user-selected"
+else
+  echo "    ! 没找到 macos/Runner,跳过"
+fi
+
+echo "==> [5/5] flutter pub get"
 flutter pub get
 
 echo
