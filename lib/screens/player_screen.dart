@@ -190,6 +190,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _subs.add(_player.stream.error.listen((e) {
       if (!mounted || e.isEmpty) return;
       setState(() => _error = e);
+      // 起播阶段就报错 → 自动去其它源找同一集续播(见 _maybeAutoFailover);
+      // 播到一半的报错不自动切,错误页上的「换个源」按钮还在,由人决定
+      unawaited(_maybeAutoFailover());
     }));
     _subs.add(_player.stream.completed.listen((done) {
       if (done) _onCompleted();
@@ -229,7 +232,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
         play: true,
       );
     } catch (e) {
-      if (mounted) setState(() => _error = '无法打开：$e');
+      if (mounted) {
+        setState(() => _error = '无法打开：$e');
+        // open 直接抛错(地址非法等)也走自动换源兜底
+        unawaited(_maybeAutoFailover());
+      }
       return;
     }
 
@@ -1350,12 +1357,50 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// 到其它 API 源里找同一部剧的同一集：搜索 -> 候选列表 -> 用户挑源 ->
   /// （必要时）补详情 -> 集数对齐 -> 落库 -> 带进度切换。
-  Future<void> _switchSource() async {
+  // ------------------------------------------------------------ 自动换源
+
+  /// 自动换源已尝试过的源 id(API 源)。会话级记忆:防止在坏源之间来回弹,
+  /// 也避免一个源对这部剧全坏时反复撞墙。手动换源不受它限制。
+  final Set<String> _autoTriedSources = {};
+
+  /// 已为哪条条目自动换过源(一次),防止同一条目的多个报错事件触发连环切换。
+  String? _autoTriedKey;
+
+  /// 播放失败时自动找其它源播同一集 —— 「保证能看」的核心兜底。
+  /// 触发条件(全部满足才动):
+  /// - 不在切换中、当前是 API 来源且还有别的源可试;
+  /// - 位置还是 0(= 起播就没成功;播到一半的错交给人);
+  /// - 这条条目还没自动试过。
+  /// 选择策略:排除试过的源,集数匹配置信度高的优先;拿不准集数时绝不瞎猜
+  /// (中止自动流程,回到错误页让人手动选),这是沿用 [Aggregator.matchEpisode]
+  /// 的既有红线。
+  Future<void> _maybeAutoFailover() async {
     if (_switching || _items.isEmpty) return;
-    final others =
-        _apiSources.where((s) => s.id != _current.sourceId).take(Aggregator.maxSwitchSources).toList();
+    if (_current.sourceId == null || _apiSources.length <= 1) return;
+    if (_position != Duration.zero) return; // 已经播起来了,不折腾
+    final key = _current.id;
+    if (_autoTriedKey == key) return;
+    _autoTriedKey = key;
+    _autoTriedSources.add(_current.sourceId!);
+
+    _showFlash('播放失败，自动尝试其它源…');
+    // 给 mpv 一点收尾时间,flash 也得以显示;期间用户手动操作了就不插手
+    await Future<void>.delayed(const Duration(milliseconds: 900));
+    if (!mounted || _error == null || _switching || _position != Duration.zero) return;
+
+    await _switchSource(auto: true);
+  }
+
+  Future<void> _switchSource({bool auto = false}) async {
+    if (_switching || _items.isEmpty) return;
+    final others = _apiSources
+        .where((s) =>
+            s.id != _current.sourceId &&
+            (!auto || !_autoTriedSources.contains(s.id)))
+        .take(Aggregator.maxSwitchSources)
+        .toList();
     if (others.isEmpty) {
-      _showFlash('没有其他源');
+      if (!auto) _showFlash('没有其他源');
       return;
     }
     final messenger = ScaffoldMessenger.of(context);
@@ -1379,6 +1424,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     setState(() { _switching = false; _switchingLabel = null; });
 
     if (cands.isEmpty) {
+      if (auto) {
+        _showFlash('其它源没找到同一集，请手动换源');
+        return;
+      }
       final failed = outcomes.where((o) => !o.ok).length;
       messenger.showSnackBar(SnackBar(
         content: Text(failed == outcomes.length && outcomes.isNotEmpty
@@ -1389,9 +1438,37 @@ class _PlayerScreenState extends State<PlayerScreen> {
       return;
     }
 
-    final picked = await _showSourceSheet(cands);
+    SourcedMedia? picked;
+    if (auto) {
+      // 自动模式:不弹选择层。排除已试过的源,按「集数匹配置信度」排序
+      // (high > medium > none/无plays),拿第一个。confidence 用
+      // matchEpisode 现算 —— 换源的核心红线是绝不猜错集。
+      final fresh =
+          cands.where((c) => !_autoTriedSources.contains(c.source.id)).toList();
+      if (fresh.isEmpty) {
+        _showFlash('其它源都自动试过了，请手动换源');
+        return;
+      }
+      int score(SourcedMedia c) {
+        if (!c.media.hasPlays) return 0;
+        final m = Aggregator.matchEpisode(
+          currentTitle: _current.title,
+          currentIndex: _index,
+          currentListLen: _items.length,
+          candidate: c.media,
+        );
+        return m.confidence == MatchConfidence.high
+            ? 3
+            : (m.confidence == MatchConfidence.medium ? 2 : 1);
+      }
+      fresh.sort((a, b) => score(b).compareTo(score(a)));
+      picked = fresh.first;
+      _autoTriedSources.add(picked.source.id);
+    } else {
+      picked = await _showSourceSheet(cands);
+    }
     if (picked == null || !mounted) return;
-    await _switchTo(picked);
+    await _switchTo(picked, auto: auto);
   }
 
   Future<SourcedMedia?> _showSourceSheet(List<SourcedMedia> cands) {
@@ -1441,7 +1518,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   /// 执行切换：补详情（如需）-> 集数对齐 -> 落库 -> 迁移进度 -> 重新起播。
-  Future<void> _switchTo(SourcedMedia sm) async {
+  /// [auto] = 自动换源路径:拿不准集数时直接放弃(回到错误页),
+  /// 不弹选集层 —— 那是人工介入才该出现的 UI。
+  Future<void> _switchTo(SourcedMedia sm, {bool auto = false}) async {
     final messenger = ScaffoldMessenger.of(context);
     setState(() { _switching = true; _switchingLabel = '正在其他源查找同一集…'; });
 
@@ -1475,6 +1554,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     var idx = match.index;
     if (match.confidence == MatchConfidence.none && media.plays.length > 1) {
+      if (auto) {
+        // 自动模式绝不瞎猜集数:放弃切换,错误页上的手动换源/选集还在
+        setState(() { _switching = false; _switchingLabel = null; });
+        _showFlash('自动换源对不上集数，请手动换源');
+        return;
+      }
       // 匹配拿不准 → 绝不自动猜，弹选集让用户自己点
       setState(() { _switching = false; _switchingLabel = null; });
       final picked = await _showPlayPicker(media);
@@ -1513,7 +1598,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _index = idx; // 先夹好，避免 build 在 _open 之前用旧下标越界
       _error = null;
     });
-    _showFlash('已切到 ${sm.source.name}');
+    _showFlash(auto ? '已自动切到 ${sm.source.name}' : '已切到 ${sm.source.name}');
     await _open(idx, resume: false, forceStart: resumePos);
   }
 
