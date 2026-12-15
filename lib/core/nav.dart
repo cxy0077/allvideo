@@ -5,6 +5,7 @@ import '../data/downloader.dart';
 import '../models/models.dart';
 import '../screens/player_screen.dart';
 import '../state/library_state.dart';
+import 'share_link.dart' show webPlayerShareLink;
 
 /// 进入播放页，返回后自动把库里的进度刷新一遍。
 ///
@@ -18,18 +19,8 @@ Future<void> openPlayer(BuildContext context, List<MediaItem> items, int index) 
   await LibraryState.of(context, listen: false).reloadItems();
 }
 
-/// 把播放地址变成「浏览器打开即看」的分享链接：
-/// - HLS(m3u8):包进 hls-js 官方 demo 页，任何浏览器都能直接播；
-/// - mp4 等直链：原样分享，浏览器原生能播/能下载。
-/// 纯链接拼装，不上传、不经过任何自己的服务 —— 打开网页是对方浏览器
-/// 直连原视频源，和你转发原始地址效果一致，只是解决了浏览器不认 m3u8 的问题。
-String webPlayerShareLink(String url) {
-  final u = url.trim();
-  if (u.contains('.m3u8')) {
-    return 'https://hls-js.netlify.app/demo/?src=' + Uri.encodeComponent(u);
-  }
-  return u;
-}
+// webPlayerShareLink 已挪到 core/share_link.dart(播放页也要用,
+// 放这里会跟 player_screen 形成循环 import)。
 
 /// 长按条目弹出的操作菜单。
 Future<void> showItemActions(BuildContext context, MediaItem item) async {
