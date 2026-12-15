@@ -1,0 +1,74 @@
+name: 每周验证码邮件
+
+# 给 App 的每周动态验证码门锁(core/gate.dart)发码:
+# 周一(北京时间)把当周 6 位验证码发到所有者邮箱,App 启动校验一次管 7 天。
+# 首次使用请手动 Run workflow 一次(配好 Secrets 之后),别等排程。
+on:
+  schedule:
+    - cron: '5 16 * * 0' # 周日 16:05 UTC = 周一 00:05 北京
+  workflow_dispatch:
+
+jobs:
+  mail:
+    name: 生成并发送当周验证码
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 发送
+        env:
+          # 仓库 Settings → Secrets and variables → Actions 里配置:
+          # ALLVIDEO_GATE_SECRET  = lib/core/gate.dart 里 _kGateSecret 的值
+          #   (两侧必须一致,否则邮件验证码与 App 算的对不上)
+          # ALLVIDEO_MAIL_SMTP_CODE = 163 邮箱的 SMTP 授权码
+          #   (邮箱网页端:设置 → POP3/SMTP/IMAP → 开启服务 → 生成授权码)
+          GATE_SECRET: ${{ secrets.ALLVIDEO_GATE_SECRET }}
+          SMTP_CODE: ${{ secrets.ALLVIDEO_MAIL_SMTP_CODE }}
+          MAIL_TO: cxynp007@163.com
+        run: |
+          set -euo pipefail
+          if [ -z "$GATE_SECRET" ] || [ -z "$SMTP_CODE" ]; then
+            echo "!! 缺 Secrets:先在 仓库 Settings → Secrets and variables → Actions 添加"
+            echo "   ALLVIDEO_GATE_SECRET  (值=lib/core/gate.dart 的 _kGateSecret)"
+            echo "   ALLVIDEO_MAIL_SMTP_CODE (163 邮箱 SMTP 授权码)"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, time, smtplib
+          from email.mime.text import MIMEText
+          from email.header import Header
+
+          # 与 lib/core/gate.dart 的 fnv1a 逐位一致(输入保持 ASCII)
+          def fnv1a(s):
+              h = 0x811C9DC5
+              for ch in s.encode('ascii'):
+                  h ^= ch
+                  h = (h * 0x01000193) & 0xFFFFFFFF
+              return h
+
+          secret = os.environ['GATE_SECRET']
+          week = int(time.time() // 604800)
+          code = str((fnv1a('%s|%d' % (secret, week)) ^ fnv1a('%d|%s' % (week, secret))) % 1000000).zfill(6)
+
+          start = time.strftime('%Y-%m-%d %H:%M', time.gmtime(week * 604800))
+          end = time.strftime('%Y-%m-%d %H:%M', time.gmtime((week + 1) * 604800))
+          body = (
+              'AllVideo 每周验证码\n\n'
+              '    %s\n\n'
+              '有效周(UTC):%s ~ %s\n'
+              '换周过渡期:上一周的验证码也可用。\n'
+              '在 App 启动页输入即可,一次验证管用 7 天。\n'
+              '(此邮件由 GitHub Actions 周一自动发送)' % (code, start, end)
+          )
+
+          msg = MIMEText(body, 'plain', 'utf-8')
+          msg['Subject'] = Header('AllVideo 每周验证码 %s' % code, 'utf-8')
+          msg['From'] = 'cxynp007@163.com'
+          msg['To'] = os.environ['MAIL_TO']
+
+          # 163 SMTP 必须 SSL(465),From 必须等于登录账号,否则拒发
+          with smtplib.SMTP_SSL('smtp.163.com', 465, timeout=30) as s:
+              s.login('cxynp007@163.com', os.environ['SMTP_CODE'])
+              s.sendmail('cxynp007@163.com', [os.environ['MAIL_TO']], msg.as_string())
+          print('已发送验证码给 %s (week=%d)' % (os.environ['MAIL_TO'], week))
+          PY
