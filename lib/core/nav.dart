@@ -5,7 +5,7 @@ import '../data/downloader.dart';
 import '../models/models.dart';
 import '../screens/player_screen.dart';
 import '../state/library_state.dart';
-import 'share_link.dart' show webPlayerShareLink;
+import 'share_link.dart' show webPlayerShareLinkProbed;
 
 /// 进入播放页，返回后自动把库里的进度刷新一遍。
 ///
@@ -128,7 +128,14 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
     await Clipboard.setData(ClipboardData(text: item.mediaUrl));
     messenger.showSnackBar(const SnackBar(content: Text('地址已复制')));
   } else if (action == _ItemAction.shareWeb) {
-    await Clipboard.setData(ClipboardData(text: webPlayerShareLink(item.mediaUrl)));
+    // 扩展名认不出的地址要先探测(最多 8s),给个「正在生成」的过渡提示
+    messenger.showSnackBar(const SnackBar(
+      content: Text('正在生成分享链接…'),
+      duration: Duration(seconds: 10),
+    ));
+    final link = await webPlayerShareLinkProbed(item.mediaUrl);
+    await Clipboard.setData(ClipboardData(text: link));
+    messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
         const SnackBar(content: Text('链接已复制，发给任何人，浏览器打开即看')));
   } else if (action == _ItemAction.remove) {

@@ -9,7 +9,7 @@ import '../core/episode.dart';
 import '../core/format.dart';
 import '../core/hls.dart';
 import '../core/llm_defaults.dart';
-import '../core/share_link.dart' show webPlayerShareLink;
+import '../core/share_link.dart' show webPlayerShareLinkProbed;
 import '../core/theme.dart';
 import '../data/aggregator.dart';
 import '../data/api_client.dart';
@@ -633,11 +633,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
             _iconButton(Icons.speed, () => _pickRate(), tooltip: '倍速 $_rate×'),
             // 分享:复制一个「浏览器打开即看」的链接(微信里粘贴给谁都能看)。
             // 看到一半随手分享是最自然的时机,放顶栏而不是藏进长按菜单。
+            // 扩展名认不出的地址要先探测是不是 HLS(最多 8s),期间 flash 提示。
             IconButton(
               tooltip: '分享播放链接',
               onPressed: () async {
-                await Clipboard.setData(
-                    ClipboardData(text: webPlayerShareLink(_current.mediaUrl)));
+                _showFlash('正在生成链接…');
+                final link = await webPlayerShareLinkProbed(_current.mediaUrl);
+                await Clipboard.setData(ClipboardData(text: link));
                 if (!mounted) return;
                 _showFlash('链接已复制，浏览器打开即看');
               },
