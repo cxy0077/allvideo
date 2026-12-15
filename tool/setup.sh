@@ -58,7 +58,10 @@ if [[ -f "$MANIFEST" ]]; then
   sed -i 's|android:label="[^"]*"|android:label="AllVideo"|' "$MANIFEST"
   echo "    * 应用名 -> AllVideo"
 else
-  echo "    ! 没找到 $MANIFEST，跳过"
+  # 花括号必须加：macOS 自带 bash 3.2 会把紧跟变量名的全角逗号粘进变量名，
+  # 变成 MANIFEST<乱码> 触发 set -u 的 unbound variable（Linux bash 5 没这问题，
+  # 所以 Android CI 从没暴露过）。
+  echo "    ! 没找到 ${MANIFEST}，跳过"
 fi
 
 # media_kit 要求 minSdk 21。Flutter 默认值本来就是 21，这里显式钉死，
