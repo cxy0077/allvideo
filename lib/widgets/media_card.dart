@@ -315,55 +315,18 @@ class MediaRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 纯名字行(用户 2026-12-15 要求「只展示名字」):本地视频没有海报,
+    // 缩略图位置永远是首字色块,又占地方又乱;源名/进度副标题一并砍掉。
     return ListTile(
       onTap: onTap,
       onLongPress: onLongPress,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-      leading: ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: SizedBox(
-          width: 92,
-          child: _Poster(item: item, aspectRatio: 16 / 9),
-        ),
-      ),
+      dense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
       title: Text(
         item.title,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 14, color: Colors.white),
-      ),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (item.groupTitle != null)
-            Text(item.groupTitle!,
-                maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 11, color: Colors.white38)),
-          if (item.hasProgress)
-            Row(
-              children: [
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(2),
-                    child: LinearProgressIndicator(
-                      value: item.progressRatio,
-                      minHeight: 2,
-                      backgroundColor: Colors.white12,
-                      valueColor: const AlwaysStoppedAnimation(Color(0xFF00CC36)),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  formatProgress(item.progressMs, item.durationMs),
-                  style: const TextStyle(fontSize: 10, color: Colors.white38),
-                ),
-              ],
-            )
-          else
-            Text(item.sourceId == null ? '本地' : '播放列表',
-                style: const TextStyle(fontSize: 11, color: Colors.white24)),
-        ],
       ),
       trailing: trailing ??
           (item.favorite ? const Icon(Icons.favorite, size: 16, color: Color(0xFFFF5C7A)) : null),

@@ -5,6 +5,7 @@ import 'core/theme.dart';
 import 'screens/browse_screen.dart';
 import 'screens/discovery_home.dart';
 import 'screens/favorites_screen.dart';
+import 'screens/local_screen.dart';
 import 'screens/settings_screen.dart';
 import 'state/library_state.dart';
 
@@ -170,11 +171,12 @@ class _GateScreenState extends State<_GateScreen> {
   }
 }
 
-/// 底部四个 tab 的外壳。用 IndexedStack 保住各页的滚动位置和输入状态。
+/// 底部五个 tab 的外壳。用 IndexedStack 保住各页的滚动位置和输入状态。
 ///
-/// 顺序与 [LibraryState.requestBrowseSearch] 里写死的跳转索引耦合:
-/// 0 首页(发现/热榜) / 1 分类(搜索+CMS分类) / 2 收藏(片库) / 3 我的。
-/// 改顺序必须同步改 library_state.dart 里的 _pendingTab。
+/// 顺序与 [LibraryState.requestBrowseSearch]/[LibraryState.kTabLocal] 等
+/// 写死的跳转索引耦合:
+/// 0 首页(发现/热榜) / 1 分类(搜索+CMS分类) / 2 收藏(片库) / 3 本地 / 4 我的。
+/// 改顺序必须同步改 library_state.dart 里的索引。
 class ShellScreen extends StatefulWidget {
   const ShellScreen({super.key});
 
@@ -204,6 +206,7 @@ class _ShellScreenState extends State<ShellScreen> {
           DiscoveryHomeScreen(),
           BrowseScreen(),
           FavoritesScreen(),
+          LocalScreen(),
           SettingsScreen(),
         ],
       ),
@@ -225,6 +228,11 @@ class _ShellScreenState extends State<ShellScreen> {
             icon: Icon(Icons.favorite_border),
             selectedIcon: Icon(Icons.favorite),
             label: '收藏',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.folder_outlined),
+            selectedIcon: Icon(Icons.folder),
+            label: '本地',
           ),
           NavigationDestination(
             icon: Icon(Icons.person_outline),

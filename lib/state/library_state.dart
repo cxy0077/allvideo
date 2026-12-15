@@ -268,8 +268,19 @@ class LibraryState extends ChangeNotifier {
 
   // ------------------------------------------------------------ 跨页跳转
 
+  /// 「本地」tab 的底栏索引(0首页/1分类/2收藏/3本地/4我的)。
+  /// 加完本地视频后跳过去用([pickAndAddLocalVideos])。
+  static const int kTabLocal = 3;
+
   String? _pendingBrowseQuery;
   int? _pendingTab;
+
+  /// 编程切 tab:目前用在「加完本地视频 → 切到本地 tab」。
+  /// ShellScreen 消费 [_pendingTab],取出即置空,只触发一次。
+  void requestTab(int index) {
+    _pendingTab = index;
+    notifyListeners();
+  }
 
   /// 网页 tab「找资源」：把提取到的剧名送去浏览页并请求切到那个 tab。
   /// ShellScreen 消费 [_pendingTab]，分类页消费 [_pendingBrowseQuery]，

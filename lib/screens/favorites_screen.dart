@@ -118,14 +118,8 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
           Expanded(child: _FavoritesBody()),
         ],
       ),
-      // 「添加本地视频」从右上角小图标升级为 FAB:片库页加本地视频
-      // 是高频主操作,一进页面就该看得见,不用记图标含义。
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => pickAndAddLocalVideos(context),
-        tooltip: '添加本地视频文件',
-        icon: const Icon(Icons.video_file_outlined),
-        label: const Text('本地视频'),
-      ),
+      // 添加本地视频的 FAB 已移到独立的「本地」tab(那里才是本地视频的家),
+      // 这里保留右上角小图标做次要入口。
     );
   }
 }

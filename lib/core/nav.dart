@@ -23,13 +23,11 @@ Future<void> pickAndAddLocalVideos(BuildContext context) async {
   if (paths.isEmpty) return;
   final n = await state.repository.addLocalFiles(paths);
   await state.reloadItems();
-  // 加完自动切到「最近」视图:新加的条目还没收藏、还没播放,
-  // 停在「收藏」筛选下用户会觉得"加成功了却找不到"(真实踩过的坑)。
-  // 「最近」按 播放时间/添加时间 倒序,刚加的就在最顶上。
-  state.setFilter(LibraryFilter.history);
+  // 加完直接跳到「本地」tab:新加的按加入时间排在最顶上,
+  // 「加成功却找不到」的坑用页面跳转而不是提示文案来堵。
+  state.requestTab(LibraryState.kTabLocal);
   if (!context.mounted) return;
-  messenger.showSnackBar(
-      SnackBar(content: Text('已加入 $n 个本地视频,在「收藏」页的「最近」里')));
+  messenger.showSnackBar(SnackBar(content: Text('已加入 $n 个本地视频')));
 }
 
 /// 进入播放页，返回后自动把库里的进度刷新一遍。
