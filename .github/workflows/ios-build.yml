@@ -1,0 +1,45 @@
+name: iOS 版
+
+# 手动触发：Actions 页 → 本 workflow → Run workflow。
+#
+# 产物是【未签名 IPA】（flutter build ipa --no-codesign）——CI 上没有 Apple
+# 开发者证书，这是无账号能做到的极限。装到 iPhone 的两条路：
+#   1. 侧载（免费）：Sideloadly / AltStore 用你自己的免费 Apple ID 签这个 IPA
+#      装进手机，免费签 7 天过期要重签（个人自用够用的常规玩法）；
+#   2. 有付费开发者账号：本地 clone 后打开 ios/ 用 Xcode 选自己的 Team 出包，
+#      或在仓库 Secrets 里配证书后把本 workflow 改成带签名导出（需要时再说）。
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 构建未签名 IPA
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # 只生成 ios 平台工程；setup.sh 的 iOS 补丁段会往 Info.plist 插
+      # NSAppTransportSecurity（不然 http 的采集源/直播源在 iOS 上全被 ATS 掐死）。
+      - name: 初始化工程
+        run: bash tool/setup.sh
+        env:
+          PLATFORMS: ios
+
+      - name: 构建（不签名）
+        run: flutter build ipa --release --no-codesign
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: allvideo-ios-unsigned
+          path: build/ios/ipa/*.ipa
+          if-no-files-found: error
+          retention-days: 30

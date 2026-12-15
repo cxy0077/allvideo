@@ -8,6 +8,7 @@
 #   bash tool/setup.sh              # 生成 android + windows
 #   PLATFORMS=android bash tool/setup.sh
 #   PLATFORMS=macos bash tool/setup.sh   # macos-build.yml 用
+#   PLATFORMS=ios bash tool/setup.sh     # ios-build.yml 用
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -16,11 +17,11 @@ PROJECT_NAME="allvideo"
 ORG="com.allvideo"
 PLATFORMS="${PLATFORMS:-android,windows}"
 
-echo "==> [1/5] 备份 lib/（flutter create 有可能覆盖 lib/main.dart）"
+echo "==> [1/6] 备份 lib/（flutter create 有可能覆盖 lib/main.dart）"
 rm -rf lib.bak
 cp -r lib lib.bak
 
-echo "==> [2/5] 生成平台工程：$PLATFORMS"
+echo "==> [2/6] 生成平台工程：$PLATFORMS"
 flutter create . \
   --project-name "$PROJECT_NAME" \
   --org "$ORG" \
@@ -38,7 +39,7 @@ if [[ -f test/widget_test.dart ]]; then
   echo "    - 删掉模板生成的 test/widget_test.dart"
 fi
 
-echo "==> [3/5] 打 Android 补丁"
+echo "==> [3/6] 打 Android 补丁"
 
 MANIFEST="android/app/src/main/AndroidManifest.xml"
 if [[ -f "$MANIFEST" ]]; then
@@ -193,7 +194,7 @@ GROOVY
   echo "    + $SETTINGS_GRADLE: beforeProject compileSdk -> 36 (Groovy)"
 fi
 
-echo "==> [4/5] 打 macOS 补丁"
+echo "==> [4/6] 打 macOS 补丁"
 
 # macOS 沙盒:Flutter 模板生成的 Release.entitlements 只有 app-sandbox,
 # 没有 network.client —— Release 构建里所有 HTTP(搜索/播放/热榜)都会被
@@ -220,7 +221,39 @@ else
   echo "    ! 没找到 macos/Runner,跳过"
 fi
 
-echo "==> [5/5] flutter pub get"
+echo "==> [5/6] 打 iOS 补丁"
+
+# iOS 的 ATS(传输安全)默认禁止明文 http —— 而大量采集站/直播源就是 http 的。
+# 不放宽的话 iOS 版一播 http 流就被系统静默掐断(Android 侧对应
+# usesCleartextTraffic)。整段 NSAppTransportSecurity 插进 Info.plist。
+if [[ -d ios/Runner ]]; then
+  PLIST=ios/Runner/Info.plist
+  if grep -q 'NSAppTransportSecurity' "$PLIST"; then
+    echo "    = $PLIST 已含 NSAppTransportSecurity,跳过"
+  else
+    python3 - "$PLIST" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding='utf-8').read()
+block = (
+    "\t<key>NSAppTransportSecurity</key>\n"
+    "\t<dict>\n"
+    "\t\t<key>NSAllowsArbitraryLoads</key>\n"
+    "\t\t<true/>\n"
+    "\t</dict>\n"
+)
+i = s.rfind("</dict>")
+if i < 0:
+    sys.exit("Info.plist 结构异常:找不到 </dict>")
+open(p, "w", encoding="utf-8").write(s[:i] + block + s[i:])
+print("    + NSAppTransportSecurity/NSAllowsArbitraryLoads")
+PY
+  fi
+else
+  echo "    ! 没找到 ios/Runner,跳过"
+fi
+
+echo "==> [6/6] flutter pub get"
 flutter pub get
 
 echo

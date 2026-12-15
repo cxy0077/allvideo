@@ -22,6 +22,8 @@ dependencies:
   # macOS 桌面版（CI: macos-build.yml，手动触发）。libs 包按平台生效，
   # 多余平台的依赖不参与构建，Android/Windows 包不受影响。
   media_kit_libs_macos_video: ^1.1.4
+  # iOS 版（CI: ios-build.yml，手动触发，产物为未签名 IPA，需自签/侧载）
+  media_kit_libs_ios_video: ^1.1.4
 
   # 本地存储：Android/iOS 走 sqflite，Windows/Linux 走 ffi，同一份 schema
   sqflite: ^2.3.3
