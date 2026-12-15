@@ -147,9 +147,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   ///    不存在的属性 mpv 只会静默忽略，不会抛。
   /// 2. force-seekable：部分 HTTP 直链不声明 Range 支持，mpv 判为不可
   ///    seek，快进/快退点了毫无反应；强制可 seek 后靠解复用缓存跳转。
-  /// 3. user-agent：mpv 默认 UA 是 "libmpv …"，相当一部分 CDN 直接 403
-  ///    （搜索接口和播放 CDN 不是一个服务器：搜索能出结果、播放全挂，
-  ///    十有八九就是它）。统一伪装成浏览器 UA。
+  ///
+  /// 注意：这里【不设】全局 user-agent/referrer。历史上设过全局浏览器 UA，
+  /// 结果一批 CDN 对浏览器 UA 返回 HTML 引导页而不是视频流，mpv 报
+  /// "Failed to recognize file format"（2026-12-15 真实回归）。请求头现在
+  /// 按「档位」逐次起播时随 Media.httpHeaders 传入，见 _profileHeaders。
   Future<void> _tuneMpv() async {
     final platform = _player.platform;
     if (platform is! NativePlayer) return;
@@ -157,10 +159,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
       await platform.setProperty('load-unsafe-playlist', 'yes');
       await platform.setProperty('load-unsafe-playlists', 'yes');
       await platform.setProperty('force-seekable', 'yes');
-      await platform.setProperty(
-          'user-agent',
-          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
-          '(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36');
     } catch (_) {
       // 设置失败不挡播放，最多维持 mpv 默认行为。
     }
@@ -190,9 +188,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _subs.add(_player.stream.error.listen((e) {
       if (!mounted || e.isEmpty) return;
       setState(() => _error = e);
-      // 起播阶段就报错 → 自动去其它源找同一集续播(见 _maybeAutoFailover);
+      // 起播阶段就报错 → 先逐档换请求头重试,不行再自动换源(见 _handlePlayError);
       // 播到一半的报错不自动切,错误页上的「换个源」按钮还在,由人决定
-      unawaited(_maybeAutoFailover());
+      unawaited(_handlePlayError());
     }));
     _subs.add(_player.stream.completed.listen((done) {
       if (done) _onCompleted();
@@ -202,7 +200,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// [forceStart] 是给换源用的显式起播位：新 upsert 的条目快照进度是 0，
   /// 只靠 resume 分支永远不会续播；显式位置直接进 mpv 的 start 属性
   /// （demuxer 级快速起播，不是「从头播再 seek」）。
-  Future<void> _open(int i, {bool resume = true, Duration? forceStart}) async {
+  Future<void> _open(int i,
+      {bool resume = true, Duration? forceStart, bool resetProfile = true}) async {
     if (i < 0 || i >= _items.length) return;
     final item = _items[i];
 
@@ -216,6 +215,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 主播放列表起播（ffmpeg 自己挑档），手动切过的档位状态在这里统一作废。
       _activeQualityUrl = null;
       _activeQualityLabel = null;
+      // 请求头档位：正常路径每次起播都从 0 档重来；
+      // 只有「换头重试」(_handlePlayError) 传 resetProfile:false 保留已升档的值。
+      if (resetProfile) _headerProfile = 0;
     });
 
     Duration? start = forceStart;
@@ -226,16 +228,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (p > const Duration(seconds: 15) && (d - p) > tail) start = p;
     }
 
+    // 请求头按档位随 Media 传入(不用全局 mpv 属性):不同 CDN 脾气相反 ——
+    // 有的见 libmpv UA 就 403,有的见浏览器 UA 就给 HTML 引导页。
+    final headers = _playHeadersFor(item);
+
     try {
       await _player.open(
-        Media(item.mediaUrl, start: start, httpHeaders: item.httpHeaders),
+        Media(item.mediaUrl, start: start, httpHeaders: headers),
         play: true,
       );
     } catch (e) {
       if (mounted) {
         setState(() => _error = '无法打开：$e');
-        // open 直接抛错(地址非法等)也走自动换源兜底
-        unawaited(_maybeAutoFailover());
+        // open 直接抛错(地址非法等)同样先试换头,再走换源兜底
+        unawaited(_handlePlayError());
       }
       return;
     }
@@ -247,14 +253,78 @@ class _PlayerScreenState extends State<PlayerScreen> {
       await _player.setSubtitleTrack(SubtitleTrack.no());
     }
 
-    // 一批采集站 CDN 除 UA 外还校验 Referer(瞬间 403 型报错的一大来源):
-    // 播放前把 mpv 的 referrer 设成「该条目所属源站的地址」。属性对
-    // 随后 loadfile 的文件生效;非 API 来源(本地/直播)不动它。
-    await _applySourceReferer(item.sourceId);
-
     await _repo.markPlaying(item.id);
     _restartSaveTimer();
     _scheduleHide();
+  }
+
+  /// 当前生效的播放请求头(条目自带头 + 当前档位头)。切清晰度重开流时复用它。
+  Map<String, String>? _playHeaders;
+
+  /// 请求头档位(按「历史上验证过能播」的顺序排):
+  /// 0 = 仅浏览器 UA —— 14:00 那个能播的包就是这组,治「见 libmpv UA 就 403」的 CDN;
+  /// 1 = 浏览器 UA + 源站 Referer —— 治「UA 和 Referer 两道关都查」的 CDN;
+  /// 2 = 什么都不加(mpv 原始行为)—— 治「见 Referer/浏览器 UA 就给 HTML
+  ///     防盗链引导页」的 CDN(2026-12-15 的 Failed to recognize file format
+  ///     回归就是这类:防盗链常见配置是 Referer 为空放行、非空不在白名单就拦)。
+  /// 起播失败时由 [_handlePlayError] 逐档降级重试,三档覆盖三种 CDN 脾气。
+  int _headerProfile = 0;
+
+  static const _kBrowserUa =
+      'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
+
+  Map<String, String> _playHeadersFor(MediaItem item) {
+    final referer = _sourceReferer(item.sourceId);
+    final Map<String, String> profile;
+    switch (_headerProfile) {
+      case 0:
+        profile = {'User-Agent': _kBrowserUa};
+        break;
+      case 1:
+        profile = {
+          'User-Agent': _kBrowserUa,
+          if (referer != null) 'Referer': referer,
+        };
+        break;
+      default:
+        profile = const {};
+    }
+    final merged = <String, String>{...item.httpHeaders, ...profile};
+    _playHeaders = merged.isEmpty ? null : merged;
+    return _playHeaders ?? const {};
+  }
+
+  /// 条目所属源站的 origin,用作 Referer 档位。非 API 来源返回 null。
+  String? _sourceReferer(String? sourceId) {
+    if (sourceId == null) return null;
+    for (final s in _apiSources) {
+      if (s.id != sourceId) continue;
+      try {
+        return Uri.parse(s.location).origin;
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /// 起播报错的统一处理:先逐档降请求头重试(同一条目最多升两档),
+  /// 三档都失败再交给 [_maybeAutoFailover] 去别的源找同一集。
+  /// 只在「还没播出画面」(position==0)时自动折腾,播到一半的错交给人。
+  Future<void> _handlePlayError() async {
+    if (_switching || _items.isEmpty) return;
+    if (_position != Duration.zero) return;
+
+    if (_headerProfile < 2) {
+      _headerProfile++;
+      _showFlash('播放失败，换一组请求头重试…');
+      // 给 mpv 收尾 + flash 显示的时间;期间用户手动操作了就别插手
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      if (!mounted || _switching || _position != Duration.zero) return;
+      await _open(_index, resetProfile: false);
+      return;
+    }
+    await _maybeAutoFailover();
   }
 
   void _restartSaveTimer() {
@@ -1190,7 +1260,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _switching = true;
       _switchingLabel = '正在探测清晰度…';
     });
-    final pl = await StreamQuality.probe(_current.mediaUrl, headers: _current.httpHeaders);
+    // 探测用「当前生效的播放请求头」:能播起来的那组头,探测才探得准
+    final pl = await StreamQuality.probe(
+        _current.mediaUrl, headers: _playHeaders ?? _current.httpHeaders);
     if (!mounted) return;
     setState(() {
       _switching = false;
@@ -1280,32 +1352,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return parts.join(' · ');
   }
 
-  /// 把 mpv 的 referrer 设成条目所属源站的 origin。
-  ///
-  /// 为什么:不少 CDN 的防盗链是「UA + Referer」两道关,UA 已在 _tuneMpv
-  /// 全局伪装;Referer 用源站自己的地址最可能过(同域流直接命中,第三方
-  /// CDN 一般也接受任意非空 Referer)。失败静默 —— 拿不准时宁可不设,
-  /// 不能因为这一步把播放流程卡死。
-  Future<void> _applySourceReferer(String? sourceId) async {
-    if (sourceId == null) return;
-    final platform = _player.platform;
-    if (platform is! NativePlayer) return;
-    Source? src;
-    for (final s in _apiSources) {
-      if (s.id == sourceId) {
-        src = s;
-        break;
-      }
-    }
-    if (src == null) return;
-    try {
-      final origin = Uri.parse(src.location).origin;
-      await platform.setProperty('referrer', origin);
-    } catch (_) {
-      // location 不是合法 URL / NativePlayer 属性不支持:忽略
-    }
-  }
-
   /// 执行切档：重开选中档位的地址，位置和播放态手动带过去。
   /// 只是「同一条流换一档」：不动 _items/_index、不碰 markPlaying，
   /// _save 继续把进度记在 _current.id 上。
@@ -1325,7 +1371,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 直播没有可续的时间轴，start 传 null；点播用 demuxer 级 start 直接
       // 落在原位置（同 _open 里 Media 的用法，不是「从头播再 seek」）
       await _player.open(
-        Media(v.url, start: isLive ? null : pos, httpHeaders: _current.httpHeaders),
+        Media(v.url, start: isLive ? null : pos,
+            httpHeaders: _playHeaders ?? _current.httpHeaders),
         play: wasPlaying,
       );
       // 重开流后 mpv 会重新自动挑字幕轨，全局开关关着就再压一次
@@ -1347,7 +1394,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 兜底重开条目原始地址：宁可档位回到默认，也别停在黑屏
       try {
         await _player.open(
-          Media(_current.mediaUrl, start: isLive ? null : pos, httpHeaders: _current.httpHeaders),
+          Media(_current.mediaUrl, start: isLive ? null : pos,
+              httpHeaders: _playHeaders ?? _current.httpHeaders),
           play: wasPlaying,
         );
         if (!_subsEnabled) await _player.setSubtitleTrack(SubtitleTrack.no());
