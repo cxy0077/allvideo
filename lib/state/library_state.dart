@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
@@ -27,6 +28,7 @@ class LibraryState extends ChangeNotifier {
   bool _autoplayNext = true;
   int _resumeThresholdSec = 20;
   bool _autoScanFolders = true;
+  Map<String, String> _lastSeriesSource = const {};
 
   bool get loading => _loading;
   List<Source> get sources => _sources;
@@ -151,12 +153,14 @@ class LibraryState extends ChangeNotifier {
       repository.getBool('autoplay_next', fallback: true),
       repository.getSetting('resume_threshold'),
       repository.getBool('auto_scan_folders', fallback: true),
+      repository.getSetting('series_last_source'),
     ]);
     _items = results[0] as List<MediaItem>;
     _sources = results[1] as List<Source>;
     _autoplayNext = results[2] as bool;
     _resumeThresholdSec = int.tryParse(results[3] as String? ?? '') ?? 20;
     _autoScanFolders = results[4] as bool;
+    _lastSeriesSource = _decodeStringMap(results[5] as String?);
     _loading = false;
     notifyListeners();
 
@@ -188,8 +192,66 @@ class LibraryState extends ChangeNotifier {
     await repository.setBool('auto_scan_folders', v);
   }
 
+  // -------------------------------------------------------- 同剧记住线路
+
+  /// 一部剧(归一化剧名键)最近一次用的源 id。
+  /// 换源候选 / 选集并集的默认线路把它排最前 —— 追剧的人几乎总想
+  /// 沿用上次那条线,清晰度差一档的体感远小于「莫名跳到别的源」。
+  /// 存 kv('series_last_source'),容量 200,超出按插入序淘汰最老。
+  String? lastSourceForSeries(String seriesKey) =>
+      seriesKey.isEmpty ? null : _lastSeriesSource[seriesKey];
+
+  Future<void> noteSeriesSource(String seriesKey, String sourceId) async {
+    if (seriesKey.isEmpty) return;
+    if (_lastSeriesSource[seriesKey] == sourceId) return; // 没变化不写盘
+    _lastSeriesSource[seriesKey] = sourceId;
+    if (_lastSeriesSource.length > 200) {
+      // 普通 Map 保持插入序:删掉最早插入的键
+      _lastSeriesSource.remove(_lastSeriesSource.keys.first);
+    }
+    await repository.setSetting('series_last_source', jsonEncode(_lastSeriesSource));
+  }
+
+  static Map<String, String> _decodeStringMap(String? raw) {
+    if (raw == null || raw.isEmpty) return const {};
+    try {
+      final m = jsonDecode(raw);
+      if (m is Map) {
+        return {for (final e in m.entries) e.key.toString(): e.value.toString()};
+      }
+    } catch (_) {
+      // 存坏了就当没有
+    }
+    return const {};
+  }
+
   /// 只刷新条目，不动源列表 —— 存进度后调用，比全量 load 轻。
+  /// 库变大后优先走「脏行定向补拉」(见 Repository.consumeDirtyItems):
+  /// 播放页退出只刷新真正动过的那几条,不再整表重载。
   Future<void> reloadItems() async {
+    final dirty = repository.consumeDirtyItems();
+    if (dirty != null) {
+      var changed = false;
+      for (final id in dirty) {
+        final it = await repository.itemById(id);
+        final i = _items.indexWhere((e) => e.id == id);
+        if (it == null) {
+          if (i >= 0) {
+            _items.removeAt(i);
+            changed = true;
+          }
+          continue;
+        }
+        if (i >= 0) {
+          _items[i] = it;
+        } else {
+          _items.add(it);
+        }
+        changed = true;
+      }
+      if (changed) notifyListeners();
+      return;
+    }
     _items = await repository.items();
     notifyListeners();
   }

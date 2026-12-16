@@ -6,6 +6,7 @@ import 'package:media_kit/media_kit.dart';
 
 import 'app.dart';
 import 'core/database.dart';
+import 'data/backup.dart';
 import 'data/downloader.dart';
 import 'data/repository.dart';
 import 'data/source_health.dart';
@@ -36,4 +37,6 @@ Future<void> main() async {
   // 先跑起来再异步加载，避免数据库慢的时候白屏卡住启动。
   runApp(LibraryState.wrap(state: state, child: const AllVideoApp()));
   unawaited(state.load());
+  // 库加载完看一眼自动备份:距上次超过一周就静默导一份到文档目录(保留 3 份)
+  unawaited(state.load().then((_) => SourceBackup.autoBackupOnce(repo)));
 }

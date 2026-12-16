@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../core/aes128.dart';
 import '../core/hls.dart';
 import '../models/models.dart';
 import 'quality.dart';
@@ -68,7 +69,8 @@ class DownloadTask {
 /// - 直链文件(mp4/mkv/...):单文件存盘,重启后未完成的任务会从 kv 恢复,
 ///   按磁盘上的半成品大小发 Range 断点续传;
 /// - HLS(m3u8):解析播放列表逐段缓存到本地目录,拼一份本地 m3u8 入库;
-///   重启恢复时已下好的分片直接跳过。直播流和加密流不做(见 _runHls)。
+///   重启恢复时已下好的分片直接跳过。AES-128 加密的分片在本地解密后
+///   以明文落盘(本地播放列表不带 KEY);SAMPLE-AES 和直播流不做。
 /// 下载完成的文件注册进媒体库（分组「离线缓存」），重启后仍然能离线播。
 class DownloadManager extends ChangeNotifier {
   DownloadManager._();
@@ -107,6 +109,33 @@ class DownloadManager extends ChangeNotifier {
     } catch (_) {
       return false;
     }
+  }
+
+  /// 离线缓存目录体积(字节)。统计失败返回 0。
+  static Future<int> cacheSizeBytes() async {
+    try {
+      var n = 0;
+      final dir = Directory(
+          p.join((await getApplicationSupportDirectory()).path, 'downloads'));
+      if (!await dir.exists()) return 0;
+      await for (final e in dir.list(recursive: true)) {
+        if (e is File) n += await e.length();
+      }
+      return n;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// 清空离线缓存目录(文件层面;库里的「离线缓存」条目由调用方一并删)。
+  static Future<void> clearCacheDir() async {
+    try {
+      final dir = Directory(
+          p.join((await getApplicationSupportDirectory()).path, 'downloads'));
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (_) {}
   }
 
   /// 开始下载。返回 null 表示已入队；返回字符串表示拒绝原因（直接给用户看）。
@@ -370,33 +399,56 @@ class DownloadManager extends ChangeNotifier {
         }
       }
 
-      // 3) 解析分片;直播/加密在此拦下
-      final m = _parseSegments(text, mediaUrl);
+      // 3) 解析分片;直播/SAMPLE-AES 在此拦下(AES-128 下面逐片解)
+      final m = parseMediaPlaylist(text, mediaUrl);
       if (m == null) throw const FormatException('不是媒体播放列表(没有分片)');
       if (m.live) {
         throw const FormatException('直播流(没有 ENDLIST 标记)暂不支持离线缓存');
       }
-      if (m.encrypted) {
-        throw const FormatException('该流启用了加密(AES),暂不支持离线缓存');
-      }
       if (m.segments.isEmpty) throw const FormatException('播放列表里没有分片');
+      for (final s in m.segments) {
+        final meth = s.keyMethod;
+        if (meth != null && meth != 'NONE' && meth != 'AES-128') {
+          // SAMPLE-AES 只在广电/DRM 体系里有通用解法,这里诚实拒绝
+          throw FormatException('加密方式 $meth 暂不支持(只支持 AES-128)');
+        }
+      }
 
-      // 4) 逐分片下载(3 次重试,单分片失败不连坐整任务)
+      // 4) 逐分片下载(3 次重试,单分片失败不连坐整任务);
+      //    AES-128 加密流:拉一次密钥,分片解密后以明文落盘。
       final dir = Directory(p.dirname(t.destPath));
       await dir.create(recursive: true);
       t.total = m.segments.length;
       t.received = 0;
       notifyListeners();
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+      final keyCache = <String, Aes128>{};
       try {
         for (var i = 0; i < m.segments.length; i++) {
           if (t.status == DownloadStatus.canceled) return;
           final seg = m.segments[i];
+          final encrypted = seg.keyMethod == 'AES-128';
           final f = File(p.join(dir.path, _segName(i)));
           // 断点续传:上次已下好的分片直接跳过
           if (await f.exists() && await f.length() > 0) {
             t.received++;
             continue;
+          }
+          Aes128? aes;
+          if (encrypted) {
+            final keyUrl = seg.keyUrl;
+            if (keyUrl == null) {
+              throw const FormatException('加密分片没给密钥地址');
+            }
+            aes = keyCache[keyUrl];
+            if (aes == null) {
+              final keyBytes = await _fetchBytes(client, keyUrl, item.httpHeaders);
+              if (keyBytes.length != 16) {
+                throw FormatException('密钥长度不对(${keyBytes.length} 字节,应 16)');
+              }
+              aes = Aes128(keyBytes);
+              keyCache[keyUrl] = aes;
+            }
           }
           var lastErr = 'unknown';
           var ok = false;
@@ -411,8 +463,18 @@ class DownloadManager extends ChangeNotifier {
               req.maxRedirects = 5;
               final res = await req.close();
               if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
-              final sink = f.openWrite();
-              await res.pipe(sink);
+              if (encrypted) {
+                // 密文进内存 → 解密 → 明文落盘
+                final bytes = <int>[];
+                await for (final chunk in res) {
+                  bytes.addAll(chunk);
+                }
+                final plain = aes!.decryptCbc(bytes, _segmentIv(seg));
+                await f.writeAsBytes(plain, flush: true);
+              } else {
+                final sink = f.openWrite();
+                await res.pipe(sink);
+              }
               ok = true;
             } catch (e) {
               lastErr = '$e';
@@ -476,42 +538,52 @@ class DownloadManager extends ChangeNotifier {
 
   static String _segName(int i) => 'seg_${i.toString().padLeft(5, '0')}.ts';
 
-  /// 媒体播放列表解析结果(分片 + 直播/加密标记)。
-  static _HlsMedia? _parseSegments(String text, String baseUrl) {
-    final lines = text.split(RegExp(r'\r?\n'));
-    final segs = <_HlsSeg>[];
-    var live = true; // 见到 ENDLIST 才是点播
-    var encrypted = false;
-    double? pendingDur;
-    var sawExtInf = false;
-    for (final raw in lines) {
-      final line = raw.trim();
-      if (line.isEmpty) continue;
-      if (line.startsWith('#EXTINF')) {
-        sawExtInf = true;
-        final v = line.substring(line.indexOf(':') + 1).split(',').first.trim();
-        pendingDur = double.tryParse(v);
-        continue;
-      }
-      if (line.startsWith('#EXT-X-ENDLIST')) {
-        live = false;
-        continue;
-      }
-      if (line.startsWith('#EXT-X-KEY')) {
-        // METHOD=NONE 是「显式声明不加密」,其余(AES-128/SAMPLE-AES/…)都算加密
-        if (!line.contains('METHOD=NONE')) encrypted = true;
-        continue;
-      }
-      if (line.startsWith('#')) continue;
-      // 非注释行 = 分片地址(绝对或相对,统一解析成绝对)
-      segs.add(_HlsSeg(
-        url: Uri.parse(baseUrl).resolve(line).toString(),
-        durationSec: pendingDur,
-      ));
-      pendingDur = null;
+  /// 拉一小段二进制(密钥就是 16 字节的小文件,直接整读)。
+  static Future<List<int>> _fetchBytes(
+      HttpClient client, String url, Map<String, String> headers) async {
+    final req = await client.getUrl(Uri.parse(url));
+    req.headers.set(HttpHeaders.userAgentHeader,
+        'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36');
+    headers.forEach((k, v) => req.headers.set(k, v));
+    req.followRedirects = true;
+    req.maxRedirects = 5;
+    final res = await req.close();
+    if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
+    final bytes = <int>[];
+    await for (final c in res) {
+      bytes.addAll(c);
     }
-    if (!sawExtInf) return null; // 没有 EXTINF:不是媒体播放列表
-    return _HlsMedia(segs, live, encrypted);
+    return bytes;
+  }
+
+  /// 分片的 IV:KEY 给了 IV 属性用之(0x + 32 个 hex),没给按 HLS 规范
+  /// 用分片序号(MEDIA-SEQUENCE + 出现序)的 16 字节大端。
+  static List<int> _segmentIv(HlsSegment seg) {
+    final raw = seg.keyIv;
+    if (raw != null && raw.length > 2) {
+      final hex =
+          raw.startsWith('0x') || raw.startsWith('0X') ? raw.substring(2) : raw;
+      if (hex.length == 32) {
+        final iv = <int>[];
+        for (var i = 0; i < 16; i++) {
+          final b = int.tryParse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+          if (b == null) return _seqIv(seg.mediaSequence); // hex 坏了退默认
+          iv.add(b);
+        }
+        return iv;
+      }
+    }
+    return _seqIv(seg.mediaSequence);
+  }
+
+  static List<int> _seqIv(int seq) {
+    final iv = List<int>.filled(16, 0);
+    var v = seq;
+    for (var i = 15; i >= 0; i--) {
+      iv[i] = v & 0xff;
+      v >>= 8;
+    }
+    return iv;
   }
 
   // ------------------------------------------------------------- 持久化/恢复
@@ -640,19 +712,4 @@ class DownloadManager extends ChangeNotifier {
     await repo.deleteItem(item.id);
     notifyListeners();
   }
-}
-
-/// 媒体播放列表里的一个分片。
-class _HlsSeg {
-  const _HlsSeg({required this.url, this.durationSec});
-  final String url;
-  final double? durationSec;
-}
-
-/// [_parseSegments] 的产物:分片清单 + 直播/加密标记。
-class _HlsMedia {
-  const _HlsMedia(this.segments, this.live, this.encrypted);
-  final List<_HlsSeg> segments;
-  final bool live;
-  final bool encrypted;
 }

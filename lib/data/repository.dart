@@ -29,6 +29,32 @@ class Repository {
 
   final Future<Database> _db;
 
+  // ------------------------------------------------------------ 脏行定向刷新
+
+  /// 库变大后(本地视频自动导入动辄几千行),每存一次进度就整表重载
+  /// 会把 App 拖钝。进度/收藏类小写入把受影响条目 id 记进这里,
+  /// [LibraryState.reloadItems] 优先只补拉这些行。
+  final Set<String> _dirtyItemIds = {};
+  bool _allDirty = false;
+
+  void _touch(String id) => _dirtyItemIds.add(id);
+
+  /// 标记「整表都不可信」(删源级联/清库/批量导入),下次必须全量。
+  void _touchAll() => _allDirty = true;
+
+  /// 取走脏行。null = 需要全量重载(没有脏行,或脏得太多,或被标记全量)。
+  List<String>? consumeDirtyItems() {
+    if (_allDirty) {
+      _allDirty = false;
+      _dirtyItemIds.clear();
+      return null;
+    }
+    if (_dirtyItemIds.isEmpty) return null;
+    final ids = _dirtyItemIds.toList();
+    _dirtyItemIds.clear();
+    return ids.length > 200 ? null : ids;
+  }
+
   // ---------------------------------------------------------------- sources
 
   Future<List<Source>> sources() async {
@@ -58,6 +84,7 @@ class Repository {
     final db = await _db;
     // 外键 CASCADE 会带走该源下所有条目，但收藏和进度也一起没了 —— 这是预期行为，
     // 因为「删除源」就是「我不要这批东西了」。
+    _touchAll(); // 级联删除波及面不可枚举,标记全量刷新
     await db.delete('sources', where: 'id = ?', whereArgs: [id]);
   }
 
@@ -83,17 +110,20 @@ class Repository {
 
   Future<void> setFavorite(String id, bool value) async {
     final db = await _db;
+    _touch(id);
     await db.update('items', {'favorite': value ? 1 : 0}, where: 'id = ?', whereArgs: [id]);
   }
 
   Future<void> deleteItem(String id) async {
     final db = await _db;
+    _touch(id);
     await db.delete('items', where: 'id = ?', whereArgs: [id]);
   }
 
   /// 开始播放时记一笔。进度本身由 [saveProgress] 周期性写入。
   Future<void> markPlaying(String id) async {
     final db = await _db;
+    _touch(id);
     await db.rawUpdate(
       'UPDATE items SET last_played_at = ?, play_count = play_count + 1 WHERE id = ?',
       [DateTime.now().millisecondsSinceEpoch, id],
@@ -102,6 +132,7 @@ class Repository {
 
   Future<void> saveProgress(String id, int progressMs, int durationMs) async {
     final db = await _db;
+    _touch(id);
     await db.update(
       'items',
       {
@@ -114,8 +145,21 @@ class Repository {
     );
   }
 
+  /// 本地视频首帧封面生成后写回(播放页 screenshot-to-file 之后调)。
+  Future<void> setItemPoster(String id, String posterPath) async {
+    final db = await _db;
+    _touch(id);
+    await db.update(
+      'items',
+      {'poster_url': posterPath},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
   Future<void> clearProgress(String id) async {
     final db = await _db;
+    _touch(id);
     await db.update(
       'items',
       {'progress_ms': 0, 'duration_ms': 0},
@@ -327,6 +371,7 @@ class Repository {
       // 已存在的条目只更新标题/封面/分组，进度和收藏原样保留。
       final old = prevById[id];
       if (old == null) added++;
+      _touch(id);
 
       batch.insert(
         'items',
@@ -511,6 +556,7 @@ class Repository {
     final db = await _db;
     final batch = db.batch();
     for (final it in items) {
+      _touch(it.id);
       batch.insert('items', it.toMap(), conflictAlgorithm: ConflictAlgorithm.ignore);
     }
     await batch.commit(noResult: true);
@@ -575,6 +621,19 @@ class Repository {
 
   Future<void> setBool(String key, bool value) => setSetting(key, value ? '1' : '0');
 
+  /// 备份用:按白名单把 kv 快照出来(只取存在的,空值跳过)。
+  Future<Map<String, String>> kvSnapshot(List<String> keys) async {
+    final db = await _db;
+    final out = <String, String>{};
+    for (final k in keys) {
+      final rows = await db.query('kv', where: 'k = ?', whereArgs: [k], limit: 1);
+      if (rows.isEmpty) continue;
+      final v = rows.first['v'] as String?;
+      if (v != null && v.isNotEmpty) out[k] = v;
+    }
+    return out;
+  }
+
   // ------------------------------------------------------------ 搜索历史
 
   /// 搜索历史存 kv 里的一个 JSON 数组(最新在前,上限 20 条)。
@@ -610,11 +669,20 @@ class Repository {
 
   Future<void> clearSearchHistory() => setSetting(_kSearchHistoryKey, '[]');
 
+  /// 删除「离线缓存」分组的全部条目(文件由 DownloadManager.clearCacheDir 删)。
+  /// 返回删除条数。
+  Future<int> deleteCacheItems() async {
+    final db = await _db;
+    _touchAll();
+    return await db.delete('items', where: "group_title = '离线缓存'");
+  }
+
   /// 「清除全部数据」的当前口径:删条目(连带进度/收藏)和可再生成的缓存,
   /// 【源不动】—— 重新攒一套源的成本远高于重新拉条目。
   Future<void> wipeLibrary() async {
     final db = await _db;
     // 外键 CASCADE 只在删 sources 时生效;直接删 items 即可带走全部条目
+    _touchAll();
     await db.delete('items');
     await db.delete('kv',
         where: 'k = ? OR k = ?',

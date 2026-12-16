@@ -162,6 +162,114 @@ int? _resolutionPart(String? res, int index) {
   return int.tryParse(parts[index].trim());
 }
 
+// ------------------------------------------------------------ 媒体播放列表
+
+/// 媒体播放列表里的一个分片。key 三件套(method/url/iv)继承自它前面
+/// 最近的 #EXT-X-KEY;mediaSequence 是这一片的序号(默认 IV 要用)。
+class HlsSegment {
+  const HlsSegment({
+    required this.url,
+    required this.mediaSequence,
+    this.durationSec,
+    this.keyMethod,
+    this.keyUrl,
+    this.keyIv,
+  });
+
+  /// 已解析成绝对地址。
+  final String url;
+
+  /// #EXT-X-MEDIA-SEQUENCE 起始值 + 分片出现序。HLS 规定:KEY 没给 IV 时,
+  /// 默认 IV = 这个序号的 16 字节大端表示。
+  final int mediaSequence;
+
+  final double? durationSec;
+
+  /// 'AES-128' / 'NONE' / null(沿用之前的 KEY 或从头没有)。
+  final String? keyMethod;
+  final String? keyUrl;
+
+  /// IV 属性原文(`0x...`),没给就是 null(用 mediaSequence 默认 IV)。
+  final String? keyIv;
+}
+
+/// [parseMediaPlaylist] 的产物。
+class HlsMedia {
+  const HlsMedia({required this.segments, required this.live});
+  final List<HlsSegment> segments;
+
+  /// 没有 #EXT-X-ENDLIST = 直播。
+  final bool live;
+
+  /// 有没有加密分片(SAMPLE-AES 之外都可以离线解)。
+  bool get encrypted =>
+      segments.any((s) => s.keyMethod != null && s.keyMethod != 'NONE');
+}
+
+/// 解析媒体播放列表(分片清单)。不是 HLS(没有 #EXTM3U 头)或不是
+/// 媒体列表(没有任何 #EXTINF)返回 null。纯本地字符串计算。
+HlsMedia? parseMediaPlaylist(String text, String baseUrl) {
+  final t = text.trim();
+  if (!t.startsWith('#EXTM3U')) return null;
+
+  final lines = t.split(RegExp(r'\r?\n'));
+  final segs = <HlsSegment>[];
+  var live = true;
+  var sawExtInf = false;
+  var mediaSeq = 0;
+  var seqOffset = 0;
+  double? pendingDur;
+
+  // 当前生效的 KEY(对后续所有分片生效,直到下一条 KEY 标签)
+  String? keyMethod;
+  String? keyUrl;
+  String? keyIv;
+
+  for (final raw in lines) {
+    final line = raw.trim();
+    if (line.isEmpty) continue;
+
+    if (line.startsWith('#EXTINF')) {
+      sawExtInf = true;
+      final v = line.substring(line.indexOf(':') + 1).split(',').first.trim();
+      pendingDur = double.tryParse(v);
+      continue;
+    }
+    if (line.startsWith('#EXT-X-ENDLIST')) {
+      live = false;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE')) {
+      mediaSeq = int.tryParse(line.substring(line.indexOf(':') + 1).trim()) ?? 0;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-KEY')) {
+      final attrs = _splitAttributes(line.substring(line.indexOf(':') + 1));
+      keyMethod = attrs['METHOD'];
+      final uri = attrs['URI'];
+      keyUrl = uri == null || uri.isEmpty ? null : _resolveUri(uri, baseUrl);
+      keyIv = attrs['IV'];
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+
+    // 非注释行 = 分片地址(绝对或相对,统一解析成绝对)
+    segs.add(HlsSegment(
+      url: _resolveUri(line, baseUrl),
+      mediaSequence: mediaSeq + seqOffset,
+      durationSec: pendingDur,
+      keyMethod: keyMethod,
+      keyUrl: keyUrl,
+      keyIv: keyIv,
+    ));
+    seqOffset++;
+    pendingDur = null;
+  }
+
+  if (!sawExtInf) return null;
+  return HlsMedia(segments: segs, live: live);
+}
+
 String _resolveUri(String uri, String? baseUrl) {
   if (baseUrl == null || baseUrl.isEmpty) return uri;
   if (uri.startsWith('http://') || uri.startsWith('https://')) return uri;

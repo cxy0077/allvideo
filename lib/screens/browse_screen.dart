@@ -195,6 +195,24 @@ class _BrowseScreenState extends State<BrowseScreen> {
       if (mounted) setState(() => _history = h);
     }));
 
+    // 同词短缓存(5 分钟,进程内):「回看刚才搜过的词」是高频动作,
+    // 而聚合搜索一次全源并行的电耗不小。换源下拉/改词/超时都会绕开缓存。
+    final cacheKey = '$sel|$q';
+    if (_searchCacheKey == cacheKey &&
+        DateTime.now().difference(_searchCacheAt) < _kSearchCacheTtl &&
+        (_searchCacheFound.isNotEmpty || _searchCacheFailed.isNotEmpty)) {
+      setState(() {
+        _searching = false;
+        _clearSearchResults();
+        _hits = Aggregator.groupBySeries(_searchCacheFound);
+        _failed = List.of(_searchCacheFailed);
+        _error = _searchCacheFound.isEmpty && _searchCacheFailed.isNotEmpty
+            ? '${_searchCacheFailed.length} 个源都没返回结果：\n${_searchCacheFailed.join('\n')}'
+            : null;
+      });
+      return;
+    }
+
     // 累积器放在闭包外，onSourceDone 每源返回就合并一次（增量渲染，
     // 慢源不拖住快源的结果展示）。
     final found = <SourcedMedia>[];
@@ -230,7 +248,21 @@ class _BrowseScreenState extends State<BrowseScreen> {
           ? '${failed.length} 个源都没返回结果：\n${failed.join('\n')}'
           : null;
     });
+
+    // 搜索成功收尾后进短缓存(见 _search 顶部注释)
+    _searchCacheKey = cacheKey;
+    _searchCacheAt = DateTime.now();
+    _searchCacheFound = List.of(found);
+    _searchCacheFailed = List.of(failed);
   }
+
+  // -------------------------------------------------------------- 搜索短缓存
+
+  static const _kSearchCacheTtl = Duration(minutes: 5);
+  String? _searchCacheKey;
+  DateTime _searchCacheAt = DateTime.now();
+  List<SourcedMedia> _searchCacheFound = const [];
+  List<String> _searchCacheFailed = const [];
 
   /// 清空搜索结果及展开/选集缓存。缓存必须跟着清：hit.key 是剧名归一键，
   /// 新一轮搜索的同名剧会命中上一轮的旧选集行（条目对象都换了）。
@@ -322,16 +354,33 @@ class _BrowseScreenState extends State<BrowseScreen> {
     }
   }
 
-  /// 行点击 = 默认播最清晰。为什么要先探测：产品要求「默认播最清晰」，
-  /// 而各源 m3u8 的档位只有拉一次主播放列表才知道。rankByProbedQuality
-  /// 并行探测（最多 4 路、每路 8s），探测失败不连坐、绝不抛，
+  /// 行点击 = 默认播这条线:① 这部剧**上次用的源**(追剧的人几乎总想
+  /// 沿用那条线,清晰度差一档的体感远小于「莫名跳源」);② 没记过才走
+  /// 「最清晰」。为什么要先探测：产品要求「默认播最清晰」，而各源 m3u8
+  /// 的档位只有拉一次主播放列表才知道。rankByProbedQuality 并行探测
+  /// （最多 4 路、每路 8s），探测失败不连坐、绝不抛，
   /// 最坏退化成原顺序（源配置顺序）播第一条。
   Future<void> _playBestRow(String rowKey, EpisodeRow row) async {
     if (_openingId != null) return; // 防重入：同一时刻只允许一个「打开」流程
     setState(() => _openingId = rowKey);
-    final ranked = await rankByProbedQuality<EpisodeCandidate>(row.candidates, (c) => c.url);
-    if (!mounted) return;
-    await _playCandidate(ranked.first);
+    final remembered =
+        LibraryState.of(context, listen: false).lastSourceForSeries(rowKey);
+    EpisodeCandidate? hit;
+    if (remembered != null) {
+      for (final c in row.candidates) {
+        if (c.entry.source.id == remembered) {
+          hit = c;
+          break;
+        }
+      }
+    }
+    if (hit != null) {
+      await _playCandidate(hit);
+    } else {
+      final ranked = await rankByProbedQuality<EpisodeCandidate>(row.candidates, (c) => c.url);
+      if (!mounted) return;
+      await _playCandidate(ranked.first);
+    }
     if (mounted) setState(() => _openingId = null);
   }
 
@@ -1293,7 +1342,8 @@ class _BrowseScreenState extends State<BrowseScreen> {
       messenger.showSnackBar(const SnackBar(content: Text('还没有可备份的源')));
       return;
     }
-    final json = SourceBackup.encode(sources, state.items);
+    final json = SourceBackup.encode(
+        sources, state.items, await state.repository.kvSnapshot(SourceBackup.kvWhitelist));
     final path = await SourceBackup.saveToDisk(json);
     if (!mounted) return;
     if (path != null) {
@@ -1364,6 +1414,13 @@ class _BrowseScreenState extends State<BrowseScreen> {
     }
 
     final nItems = await state.restoreBackupItems(data.items, remap);
+    // v3 备份还带 kv 设置(assrt token / LLM 配置 / 开关):写回后整体重读
+    if (data.kv.isNotEmpty) {
+      for (final e in data.kv.entries) {
+        await state.repository.setSetting(e.key, e.value);
+      }
+      await state.load();
+    }
     if (!mounted) return;
     setState(() {
       _clearSearchResults();
@@ -1808,10 +1865,9 @@ class _SeriesSection extends StatelessWidget {
                       width: 44,
                       height: 60,
                       child: hit.poster != null && hit.poster!.isNotEmpty
-                          ? Image.network(
-                              hit.poster!,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => PosterFallback(title: hit.title),
+                          ? PosterImage(
+                              url: hit.poster!,
+                              fallbackTitle: hit.title,
                             )
                           : PosterFallback(title: hit.title),
                     ),
@@ -1972,13 +2028,10 @@ class _SeriesGridCard extends StatelessWidget {
                 child: Stack(
                   children: [
                     hit.poster != null
-                        ? AspectRatio(
+                        ? PosterImage(
+                            url: hit.poster!,
+                            fallbackTitle: hit.title,
                             aspectRatio: 2 / 3,
-                            child: Image.network(
-                              hit.poster!,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => PosterFallback(title: hit.title),
-                            ),
                           )
                         : PosterFallback(title: hit.title),
                     if (hit.entries.length > 1)

@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/nav.dart' show pickAndAddLocalVideos;
 import '../core/theme.dart';
+import '../data/downloader.dart';
+import '../data/poster_cache.dart';
 import '../data/update_check.dart';
 import '../screens/api_log_screen.dart';
 import '../screens/sources_screen.dart';
@@ -116,6 +120,13 @@ class _SettingsBody extends StatelessWidget {
               label: '看过',
               value: '${state.items.where((e) => e.lastPlayedAt != null).length}',
             ),
+          ],
+        ),
+
+        const SizedBox(height: 12),
+        _Card(
+          children: [
+            _StorageRow(state: state),
           ],
         ),
 
@@ -329,5 +340,137 @@ class _StatRow extends StatelessWidget {
                     color: Colors.white54, fontSize: 14, fontFeatures: [FontFeature.tabularFigures()])),
           ],
         ),
+      );
+}
+
+/// 存储占用:离线缓存 + 海报缓存的大小、一键清理。
+/// 进页面异步量一次(目录递归统计有成本,不做 build 里)。
+class _StorageRow extends StatefulWidget {
+  const _StorageRow({required this.state});
+  final LibraryState state;
+
+  @override
+  State<_StorageRow> createState() => _StorageRowState();
+}
+
+class _StorageRowState extends State<_StorageRow> {
+  int? _cacheBytes;
+  int? _posterBytes;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_measure());
+  }
+
+  Future<void> _measure() async {
+    final results = await Future.wait([
+      DownloadManager.cacheSizeBytes(),
+      PosterCache.sizeBytes(),
+    ]);
+    if (!mounted) return;
+    setState(() {
+      _cacheBytes = results[0] as int;
+      _posterBytes = results[1] as int;
+    });
+  }
+
+  static String _mb(int? bytes) =>
+      bytes == null ? '统计中…' : '${(bytes / 1048576).toStringAsFixed(1)} MB';
+
+  @override
+  Widget build(BuildContext context) {
+    final cache = _cacheBytes;
+    return Column(
+      children: [
+        ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+          leading: const Icon(Icons.sd_storage_outlined, color: Colors.white54),
+          title: const Text('存储占用', style: _titleStyle),
+          subtitle: Text(
+              '离线缓存 ${_mb(_cacheBytes)} · 海报缓存 ${_mb(_posterBytes)}',
+              style: _subtitleStyle),
+          // 离线缓存清了就没了(要重新下载),海报缓存随时可再生 ——
+          // 小动作直接做,大动作给确认框。
+          trailing: PopupMenuButton<String>(
+            color: kElevatedSurfaceColor,
+            icon: const Icon(Icons.more_vert, color: Colors.white38),
+            onSelected: (v) {
+              if (v == 'poster') unawaited(_clearPosters());
+              if (v == 'cache') unawaited(_clearCache());
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                  value: 'poster',
+                  child: _MenuRow(Icons.image_outlined, '清海报缓存(可再生)')),
+              PopupMenuItem(
+                  value: 'cache',
+                  child: _MenuRow(Icons.download_done_outlined, '清离线缓存(重新下)')),
+            ],
+          ),
+        ),
+        if (cache != null && cache > 0)
+          const Divider(height: 1, color: Colors.white10),
+      ],
+    );
+  }
+
+  Future<void> _clearPosters() async {
+    await PosterCache.clear();
+    await _measure();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('海报缓存已清空,下次加载重新下载')));
+  }
+
+  Future<void> _clearCache() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: const Text('清空离线缓存?'),
+        content: Text(
+            '已缓存的视频文件(${_mb(_cacheBytes)})和库里的「离线缓存」条目会一起删除,'
+            '想再看需要重新下载。收藏和在线观看不受影响。',
+            style: const TextStyle(color: Colors.white54, height: 1.6)),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFFFF5C5C)),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await DownloadManager.clearCacheDir();
+    await widget.state.repository.deleteCacheItems();
+    await widget.state.reloadItems();
+    await _measure();
+    if (!mounted) return;
+    messenger.showSnackBar(const SnackBar(content: Text('离线缓存已清空')));
+  }
+}
+
+/// 设置页弹层菜单的一行(图标 + 文字)。
+class _MenuRow extends StatelessWidget {
+  const _MenuRow(this.icon, this.text, {this.danger = false});
+  final IconData icon;
+  final String text;
+  final bool danger;
+
+  @override
+  Widget build(BuildContext context) => Row(
+        children: [
+          Icon(icon, size: 18, color: danger ? const Color(0xFFFF6B6B) : Colors.white70),
+          const SizedBox(width: 10),
+          Text(text,
+              style: TextStyle(
+                  fontSize: 13.5, color: danger ? const Color(0xFFFF6B6B) : Colors.white)),
+        ],
       );
 }

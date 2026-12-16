@@ -58,22 +58,7 @@ class SourceHealthStore {
       var h = const SourceHealth(ok: 0, fail: 0, avgMs: 0, lastAt: 0);
       if (rows.isNotEmpty) h = _decode(rows.first['v'] as String?) ?? h;
 
-      var okN = h.ok;
-      var failN = h.fail;
-      if (okN + failN >= 30) {
-        okN >>= 1;
-        failN >>= 1;
-      }
-      final total = okN + failN;
-      final avg = total == 0
-          ? elapsedMs
-          : ((h.avgMs * total + elapsedMs) / (total + 1)).round();
-      final next = SourceHealth(
-        ok: okN + (ok ? 1 : 0),
-        fail: failN + (ok ? 0 : 1),
-        avgMs: avg,
-        lastAt: DateTime.now().millisecondsSinceEpoch,
-      );
+      final next = merge(h, ok: ok, elapsedMs: elapsedMs);
       await db.insert(
         'kv',
         {
@@ -90,6 +75,27 @@ class SourceHealthStore {
     } catch (_) {
       // 统计是锦上添花,任何失败都不该影响搜索主流程
     }
+  }
+
+  /// 把一次搜索结果并进旧快照(30 次后整体减半衰减 + 均值滚动)。
+  /// 单独抽成纯函数:DB 只是 IO,衰减/均值这层逻辑值得被测试盯死。
+  static SourceHealth merge(SourceHealth prev, {required bool ok, required int elapsedMs}) {
+    var okN = prev.ok;
+    var failN = prev.fail;
+    if (okN + failN >= 30) {
+      okN >>= 1;
+      failN >>= 1;
+    }
+    final total = okN + failN;
+    final avg = total == 0
+        ? elapsedMs
+        : ((prev.avgMs * total + elapsedMs) / (total + 1)).round();
+    return SourceHealth(
+      ok: okN + (ok ? 1 : 0),
+      fail: failN + (ok ? 0 : 1),
+      avgMs: avg,
+      lastAt: DateTime.now().millisecondsSinceEpoch,
+    );
   }
 
   /// 全量读取(kv 里 source_health: 前缀的条目)。

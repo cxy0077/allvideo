@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../core/episode.dart';
 import '../core/format.dart';
@@ -48,6 +51,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _flashTimer;
 
   late Repository _repo;
+  late LibraryState _state;
   late bool _autoplayNext;
   late int _resumeThresholdSec;
 
@@ -122,6 +126,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     final state = LibraryState.of(context, listen: false);
     _repo = state.repository;
+    _state = state;
     _autoplayNext = state.autoplayNext;
     _resumeThresholdSec = state.resumeThresholdSec;
     _apiSources = state.apiSources;
@@ -187,6 +192,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (_stallTimer != null && p != _stallPosAtStart) {
         _stallTimer?.cancel();
         _stallTimer = null;
+      }
+      // 起播 1 秒左右顺手截本地视频首帧(有 _thumbTriedId 挡着,只试一次)
+      if (p > const Duration(milliseconds: 900)) {
+        unawaited(_maybeCaptureThumb());
       }
       setState(() => _position = p);
     }));
@@ -275,6 +284,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (_subDelayMs != 0) unawaited(_applySubDelay());
 
     await _repo.markPlaying(item.id);
+    // 记住「这部剧最近用的源」:选集并集的默认线路 / 换源候选排序都认它
+    final sid = item.sourceId;
+    if (sid != null) {
+      unawaited(_state.noteSeriesSource(normalizeSeriesKey(item.title), sid));
+    }
     _restartSaveTimer();
     _scheduleHide();
   }
@@ -360,10 +374,60 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Future<void> _save() async {
     if (_items.isEmpty) return;
     final id = _current.id;
-    final p = _position.inMilliseconds;
+    final pos = _position.inMilliseconds;
     final d = _duration.inMilliseconds;
     if (d <= 0) return; // 直播流没有进度可存
-    await _repo.saveProgress(id, p, d);
+    await _repo.saveProgress(id, pos, d);
+    // 内存副本同步:选集墙的「看过/看到一半」标记读的是 _items,
+    // 不同步的话本会话内重开选集墙看不到刚才的观看状态。
+    _patchItemInPlace(id, pos, d);
+  }
+
+  /// 只改内存里的那一条,不 setState(选集墙下次打开自然拿到新值)。
+  void _patchItemInPlace(String id, int progressMs, int durationMs) {
+    for (var i = 0; i < _items.length; i++) {
+      if (_items[i].id != id) continue;
+      final cur = _items[i];
+      if (cur.progressMs == progressMs && cur.durationMs == durationMs) return;
+      _items[i] = cur.copyWith(progressMs: progressMs, durationMs: durationMs);
+      return;
+    }
+  }
+
+  // ------------------------------------------------------- 本地视频首帧封面
+
+  /// 本地视频首帧封面:起播约 1 秒后用 mpv 的 screenshot-to-file 截一帧,
+  /// 落到 thumbs/ 并写回条目 —— 片库卡片 / 继续观看从此有真封面,
+  /// 不再是首字色块。网络流不截(源站本来就给海报)。每条只截一次;
+  /// 截不了(解码器不支持/命令失败)静默放弃,封面维持兜底。
+  String? _thumbTriedId;
+
+  Future<void> _maybeCaptureThumb() async {
+    if (_items.isEmpty || _thumbTriedId == _current.id) return;
+    final item = _current;
+    final url = item.mediaUrl;
+    if (url.startsWith('http://') || url.startsWith('https://')) return;
+    _thumbTriedId = item.id;
+    try {
+      final platform = _player.platform;
+      if (platform is! NativePlayer) return;
+      final dir = Directory(
+          p.join((await getApplicationSupportDirectory()).path, 'thumbs'));
+      await dir.create(recursive: true);
+      final f = File(p.join(dir.path, '${item.id}.jpg'));
+      if (await f.exists() && await f.length() > 0) {
+        // 已经截过:补一次落库(万一上次写库失败)
+        await _repo.setItemPoster(item.id, f.path);
+        return;
+      }
+      await platform.command(['screenshot-to-file', f.path, 'video']);
+      if (!mounted) return;
+      if (await f.exists() && await f.length() > 0) {
+        await _repo.setItemPoster(item.id, f.path);
+      }
+    } catch (_) {
+      // 截不了就算了,不影响播放
+    }
   }
 
   Future<void> _onCompleted() async {
@@ -1343,7 +1407,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 child: Text('选集', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
               ),
               Expanded(
-                // 爱奇艺式选集：chip 墙而不是长列表，一屏能扫到十几集
+                // 爱奇艺式选集：chip 墙而不是长列表，一屏能扫到十几集。
+                // 看过的集带状态标:看完 = 绿勾,看了一半 = 半透明绿点
+                //(进度由 _save 每 5 秒同步进 _items,追剧时墙是活的)。
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                   child: Wrap(
@@ -1351,26 +1417,51 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     runSpacing: 8,
                     children: [
                       for (var i = 0; i < _items.length; i++)
-                        ChoiceChip(
-                          selected: i == _index,
-                          showCheckmark: false,
-                          label: Text(
-                            _epLabel(_items[i], i),
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: i == _index ? Colors.black : Colors.white70,
+                        Builder(builder: (_) {
+                          final it = _items[i];
+                          final finished = it.isFinished;
+                          final partial = !finished && it.hasProgress;
+                          return ChoiceChip(
+                            selected: i == _index,
+                            showCheckmark: false,
+                            label: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (finished)
+                                  const Icon(Icons.check_circle,
+                                      size: 13, color: Color(0xFF86E086))
+                                else if (partial)
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: const BoxDecoration(
+                                        color: Color(0x6686E086), shape: BoxShape.circle),
+                                  ),
+                                if (finished || partial) const SizedBox(width: 5),
+                                Text(
+                                  _epLabel(it, i),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: i == _index
+                                        ? Colors.black
+                                        : finished
+                                            ? Colors.white38
+                                            : Colors.white70,
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                          selectedColor: const Color(0xFF00CC36),
-                          backgroundColor: kElevatedSurfaceColor,
-                          side: BorderSide.none,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                          onSelected: (_) {
-                            Navigator.of(ctx).pop();
-                            _jumpTo(i);
-                          },
-                        ),
+                            selectedColor: const Color(0xFF00CC36),
+                            backgroundColor: kElevatedSurfaceColor,
+                            side: BorderSide.none,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            onSelected: (_) {
+                              Navigator.of(ctx).pop();
+                              _jumpTo(i);
+                            },
+                          );
+                        }),
                     ],
                   ),
                 ),
@@ -1709,13 +1800,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
             (!auto || !_autoTriedSources.contains(s.id)))
         .toList()
       ..sort((a, b) {
-        final c = rateOf(b).compareTo(rateOf(a)); // 成功率降序
+        // ① 这部剧上次用的源最优先:追剧的人想沿用熟悉的线路
+        final remembered = _state.lastSourceForSeries(normalizeSeriesKey(_current.title));
+        final ra = remembered != null && a.id == remembered ? 1 : 0;
+        final rb = remembered != null && b.id == remembered ? 1 : 0;
+        final c0 = rb.compareTo(ra);
+        if (c0 != 0) return c0;
+        final c = rateOf(b).compareTo(rateOf(a)); // ② 成功率降序
         if (c != 0) return c;
         final ma = _health[a.id]?.avgMs ?? 1 << 30;
         final mb = _health[b.id]?.avgMs ?? 1 << 30;
-        final c2 = ma.compareTo(mb); // 平手比平均延迟
+        final c2 = ma.compareTo(mb); // ③ 平手比平均延迟
         if (c2 != 0) return c2;
-        return (idx[a.id] ?? 0).compareTo((idx[b.id] ?? 0)); // 再平手保持配置顺序
+        return (idx[a.id] ?? 0).compareTo((idx[b.id] ?? 0)); // ④ 再平手保持配置顺序
       });
     final others = pool.take(Aggregator.maxSwitchSources).toList();
     if (others.isEmpty) {

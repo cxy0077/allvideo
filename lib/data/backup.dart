@@ -2,9 +2,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../models/api_source.dart';
 import '../models/models.dart';
+import 'repository.dart';
 
 /// 源备份:把配好的源和用户数据(收藏/进度/播放历史)导出成一个 JSON 文件,
 /// 重装 App 后导入它一键恢复。
@@ -57,11 +60,12 @@ class BackupSource {
       );
 }
 
-/// 一份备份文件解析出来的东西:v1 只有源,v2 还带条目。
+/// 一份备份文件解析出来的东西:v1 只有源,v2 加条目,v3 加 kv 设置。
 class BackupData {
-  const BackupData({required this.sources, this.items = const []});
+  const BackupData({required this.sources, this.items = const [], this.kv = const {}});
   final List<BackupSource> sources;
   final List<MediaItem> items;
+  final Map<String, String> kv;
 }
 
 class SourceBackup {
@@ -70,10 +74,27 @@ class SourceBackup {
   /// 格式标记:导入时靠它区分「AllVideo 源备份」和 TVBox 订阅。
   static const marker = 'allvideo-sources-backup';
 
-  static String encode(List<Source> sources, List<MediaItem> items) =>
+  /// 进备份的 kv 白名单:用户填的外部服务配置和行为开关。逐个列而不是
+  /// 全量拷 kv —— source_health:* / download_tasks_pending 是运行时状态,
+  /// 备份它们没有意义还撑大文件。
+  static const kvWhitelist = [
+    'subtitles_enabled',
+    'autoplay_next',
+    'resume_threshold',
+    'auto_scan_folders',
+    'assrt_token',
+    'llm_endpoint',
+    'llm_key',
+    'llm_model',
+    'llm_protocol',
+    'search_history',
+  ];
+
+  static String encode(List<Source> sources, List<MediaItem> items,
+          [Map<String, String> kv = const {}]) =>
       const JsonEncoder.withIndent('  ').convert({
         'app': marker,
-        'version': 2,
+        'version': 3,
         'exported_at': DateTime.now().toIso8601String(),
         'sources': [
           for (final s in sources)
@@ -91,10 +112,11 @@ class SourceBackup {
           for (final it in items)
             if (it.favorite || it.progressMs > 0 || it.lastPlayedAt != null) it.toMap(),
         ],
+        'kv': kv,
       });
 
   /// 不是本格式(比如 TVBox 订阅)返回 null,调用方转其它导入流程。
-  /// v1 老备份(只有源)也认:items 为空列表。
+  /// v1/v2 老备份也认:缺的字段为空。
   static BackupData? tryDecode(String text) {
     try {
       final m = jsonDecode(text);
@@ -111,11 +133,65 @@ class SourceBackup {
               MediaItem.fromMap(e.map((k, v) => MapEntry(k.toString(), v))),
         ];
       }
-      return BackupData(sources: sources, items: items);
+      var kv = const <String, String>{};
+      final rawKv = m['kv'];
+      if (rawKv is Map) {
+        kv = {
+          for (final e in rawKv.entries) e.key.toString(): e.value.toString(),
+        };
+      }
+      return BackupData(sources: sources, items: items, kv: kv);
     } catch (_) {
       return null;
     }
   }
+
+  // ------------------------------------------------------------- 自动备份
+
+  static const _kAutoBackupAt = 'auto_backup_at';
+
+  /// 每周静默导一份全量备份到 App 文档目录 backups/(轮转保留最近 3 份)。
+  /// 失败静默:自动备份是保险丝,不能反过来影响启动。
+  /// 「记得备份」这个动作从此不需要人做 —— 手动导出仍然在,想存到
+  /// 公共位置(网盘/电脑)时用它。
+  static Future<void> autoBackupOnce(Repository repo) async {
+    try {
+      final last = int.tryParse(await repo.getSetting(_kAutoBackupAt) ?? '') ?? 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (now - last < const Duration(days: 7).inMilliseconds) return;
+
+      final sources = await repo.sources();
+      final items = await repo.items();
+      if (sources.isEmpty && items.isEmpty) return;
+
+      final dir = Directory(
+          p.join((await getApplicationDocumentsDirectory()).path, 'backups'));
+      await dir.create(recursive: true);
+      final stamp = DateTime.now();
+      final name =
+          'allvideo-backup-${stamp.year}${_two(stamp.month)}${_two(stamp.day)}-'
+          '${_two(stamp.hour)}${_two(stamp.minute)}.json';
+      await File(p.join(dir.path, name))
+          .writeAsString(encode(sources, items, await repo.kvSnapshot(kvWhitelist)));
+
+      // 轮转:文件名带时间戳,按名字倒序就是新到旧,只留 3 份
+      final files = <File>[];
+      await for (final e in dir.list()) {
+        if (e is File && e.path.endsWith('.json')) files.add(e);
+      }
+      files.sort((a, b) => b.path.compareTo(a.path));
+      for (var i = 3; i < files.length; i++) {
+        try {
+          await files[i].delete();
+        } catch (_) {}
+      }
+      await repo.setSetting(_kAutoBackupAt, now.toString());
+    } catch (_) {
+      // 下一周再试
+    }
+  }
+
+  static String _two(int v) => v.toString().padLeft(2, '0');
 
   /// 让用户挑一个本地备份文件。
   /// Android 走 SAF,withData 直接拿字节 —— 绕过 scoped storage 下

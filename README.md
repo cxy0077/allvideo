@@ -68,27 +68,33 @@ flutter build apk --release --split-per-abi
 
 ```
 lib/
-├── main.dart                 启动入口，MediaKit.ensureInitialized()
-├── app.dart                  MaterialApp + 底部三 tab 外壳
+├── main.dart                 启动入口：MediaKit 初始化、健康度统计接入、下载任务恢复
+├── app.dart                  MaterialApp + 五 tab 外壳（首页/分类/收藏/本地/我的）+ 每周验证码门锁
 ├── core/
 │   ├── database.dart         SQLite 单例，schema 建表
 │   ├── theme.dart            暗色主题
 │   ├── format.dart           时长 / 相对时间 / 标题格式化（不引 intl）
+│   ├── episode.dart          剧名/季/集解析 + 跨源归一键（含繁→简折叠）
+│   ├── local_video_scan.dart 首次进「本地」tab 扫公共媒体目录导入手机视频
 │   └── nav.dart              进播放页、长按条目的操作菜单
-├── models/models.dart        Source / MediaItem + 稳定 ID 计算
+├── models/                   Source / MediaItem / ApiSourceConfig + 稳定 ID 计算
 ├── data/
-│   ├── m3u.dart              M3U 解析器
+│   ├── m3u.dart / cms.dart   M3U / 苹果CMS 解析
+│   ├── aggregator.dart       多源聚合搜索 + 按剧分组 + 跨源同集匹配
+│   ├── api_client.dart       自定义 API 源 HTTP 层
+│   ├── subscription.dart     TVBox 订阅导入
+│   ├── downloader.dart       离线缓存：直链断点续传 + HLS 逐段下载
+│   ├── backup.dart           全量备份/恢复（源 + 收藏/进度/历史）
+│   ├── source_health.dart    源健康度（搜索成功率/延迟，换源排序用）
+│   ├── update_check.dart     应用内检查更新（latest Release）
+│   ├── subtitles.dart        在线字幕（OpenSubtitles / assrt）
 │   └── repository.dart       所有落盘读写的唯一入口
 ├── state/library_state.dart  ChangeNotifier + InheritedNotifier（没用 provider）
-├── screens/
-│   ├── home_screen.dart      媒体库：搜索 / 筛选 / 继续观看 / 网格与列表
-│   ├── sources_screen.dart   源的增删刷新
-│   ├── settings_screen.dart  自动连播、续播判定、清数据
-│   └── player_screen.dart    播放器本体
+├── screens/                  首页热榜 / 分类浏览 / 收藏片库 / 本地 / 我的 / 播放器 / 源管理
 └── widgets/media_card.dart   卡片 / 列表行 / 进度条 / 空状态
 ```
 
-`android/`、`windows/` 这些平台目录**不入 git**（见 `.gitignore`）—— 它们完全由 Flutter 版本决定，入库只会带来没完没了的冲突。每次需要时 `bash tool/setup.sh` 重新生成，脚本会顺带打好 Android 权限和 minSdk 的补丁。
+`android/`、`windows/` 这些平台目录**不入 git**（见 `.gitignore`）—— 它们完全由 Flutter 版本决定，入库只会带来没完没了的冲突。每次需要时 `bash tool/setup.sh` 重新生成，脚本会顺带打好 Android 权限（INTERNET / 媒体读取）和 minSdk 的补丁。
 
 ---
 
@@ -166,9 +172,10 @@ https://x.com/stream.m3u8
 - 单击画面 → 显隐控制条（4 秒无操作自动隐藏）
 - 双击左 / 右三分之一 → 快退 / 快进 10 秒
 - 双击中间 → 播放 / 暂停
+- 长按画面 → 2× 临时倍速（松开恢复原速）
 - 右半屏上下拖动 → 音量
 - 拖动进度条 → 跳转（直播流无时长，进度条自动换成「直播」标记）
-- 顶栏：倍速 / 字幕轨 / 音轨 / 选集
+- 顶栏：倍速 / 字幕轨 / 音轨 / 在线字幕 / 从文件挂字幕（.srt/.ass，支持 ±0.5 秒延迟微调）/ 选集
 - 底栏：音量静音 / 收藏
 
 Windows 上还支持键盘：`空格` 或 `K` 播放暂停，`←` `→` 快退快进，`↑` `↓` 音量，`Esc` 退出。
@@ -214,8 +221,10 @@ Flutter 的 gradle 模板检测到这个文件就会自动改用正式签名。
 ## 下一步
 
 - iOS / macOS：`PLATFORMS=ios,macos bash tool/setup.sh`，但 iOS 需要 Mac 和开发者证书
-- 播放失败**自动**切源（error 钩子 + 卡顿看门狗，带切换次数上限）
-- 剧集维度进度表：进度跟「剧 + 集」走而不是跟 URL 走，跨源跨会话续播、继续观看按剧去重
+- 完整剧集维度进度表：进度/收藏真正挂「剧」上（现在换源靠显式迁移 + 最近列表按剧去重，是 v1 凑合版）
+- 聚合搜索的模糊匹配（中英译名/跨站别名）：错并两部剧的代价高于少并一部，现在只做了简繁归一
 - Windows 端内置浏览器 + iframe 级流嗅探：评估迁移 flutter_inappwebview（shouldInterceptRequest 双端可用）
-- 外挂字幕文件（`.srt` / `.ass`）加载
-- 播放页亮度手势（需要额外插件）
+- assrt 字幕的 GBK 编码转码（现在交给 mpv 自动探测，个别乱码）
+- 播放页亮度手势（左半屏；需要额外插件）
+
+已从这张清单上划掉的：播放失败自动换源 + 卡顿看门狗、起播失败先重解析本源、外挂字幕加载、字幕延迟微调、长按 2× 临时倍速、HLS 离线缓存、下载断点续传、全量备份/恢复、源健康度、应用内检查更新、本地视频首次导入。

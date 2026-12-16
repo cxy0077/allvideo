@@ -1,7 +1,11 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../core/format.dart';
 import '../core/theme.dart';
+import '../data/poster_cache.dart';
 import '../models/models.dart';
 
 /// 没有封面时的兜底：根据标题哈希取一个稳定的色相，再画首字。
@@ -214,29 +218,116 @@ class _Poster extends StatelessWidget {
     if (url == null || url.isEmpty) {
       return PosterFallback(title: item.title, aspectRatio: aspectRatio);
     }
-    return AspectRatio(
+    return PosterImage(
+      url: url,
+      fallbackTitle: item.title,
       aspectRatio: aspectRatio,
-      child: Image.network(
-        url,
-        fit: BoxFit.cover,
-        // 封面拉不到是常态（防盗链、源失效），必须有兜底，不能显示红叉。
-        errorBuilder: (_, __, ___) => PosterFallback(title: item.title, aspectRatio: aspectRatio),
-        loadingBuilder: (context, child, progress) {
-          if (progress == null) return child;
-          return AspectRatio(
-            aspectRatio: aspectRatio,
-            child: const ColoredBox(
-              color: Color(0xFF1B1B22),
-              child: Center(
-                child: SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white24),
-                ),
-              ),
-            ),
-          );
-        },
+    );
+  }
+}
+
+/// 统一的海报/封面渲染:
+/// - 网络地址 → [PosterCache] 磁盘缓存,冷启动不再整页重拉;
+/// - 本地路径(首帧截屏生成的封面)→ 直接 File;
+/// - 缓存拉取失败 → 回落 Image.network(保持老行为);
+/// - 全都失败 → 首字色块。
+/// 有防盗链的图床(douban)由调用方传 [headers]。
+class PosterImage extends StatefulWidget {
+  const PosterImage({
+    super.key,
+    required this.url,
+    required this.fallbackTitle,
+    this.aspectRatio = 2 / 3,
+    this.headers,
+  });
+
+  final String url;
+  final String fallbackTitle;
+  final double aspectRatio;
+  final Map<String, String>? headers;
+
+  @override
+  State<PosterImage> createState() => _PosterImageState();
+}
+
+class _PosterImageState extends State<PosterImage> {
+  File? _file;
+
+  /// 缓存也没拿到 → 直接走网络(老路径,给 Flutter 内存缓存一次机会)。
+  bool _viaNetwork = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final u = widget.url;
+    if (u.isEmpty) return;
+    if (!u.startsWith('http://') && !u.startsWith('https://')) {
+      // 本地路径:首帧封面/已落盘的图
+      try {
+        final f = File(u);
+        if (await f.exists() && (await f.length()) > 0) {
+          if (mounted) setState(() => _file = f);
+        }
+      } catch (_) {}
+      return;
+    }
+    final f = await PosterCache.load(u, headers: widget.headers);
+    if (!mounted) return;
+    if (f != null) {
+      setState(() => _file = f);
+    } else {
+      setState(() => _viaNetwork = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final u = widget.url;
+    if (u.isEmpty) {
+      return PosterFallback(title: widget.fallbackTitle, aspectRatio: widget.aspectRatio);
+    }
+    final f = _file;
+    if (f != null) {
+      return AspectRatio(
+        aspectRatio: widget.aspectRatio,
+        // 本地文件读坏(截屏失败/被清理)也得有兜底
+        child: Image.file(
+          f,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) =>
+              PosterFallback(title: widget.fallbackTitle, aspectRatio: widget.aspectRatio),
+        ),
+      );
+    }
+    if (_viaNetwork) {
+      return AspectRatio(
+        aspectRatio: widget.aspectRatio,
+        child: Image.network(
+          u,
+          fit: BoxFit.cover,
+          headers: widget.headers,
+          // 封面拉不到是常态（防盗链、源失效），必须有兜底，不能显示红叉。
+          errorBuilder: (_, __, ___) =>
+              PosterFallback(title: widget.fallbackTitle, aspectRatio: widget.aspectRatio),
+        ),
+      );
+    }
+    // 加载中:缓存查询/下载期间的同款占位
+    return AspectRatio(
+      aspectRatio: widget.aspectRatio,
+      child: const ColoredBox(
+        color: Color(0xFF1B1B22),
+        child: Center(
+          child: SizedBox(
+            width: 18,
+            height: 18,
+            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white24),
+          ),
+        ),
       ),
     );
   }
