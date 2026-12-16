@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:sqflite/sqflite.dart';
 
-import '../core/database.dart';
 import '../core/format.dart';
 import '../core/search_history.dart';
 import '../models/api_source.dart';

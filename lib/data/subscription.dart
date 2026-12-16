@@ -71,7 +71,7 @@ class Subscription {
     if (!isIndex) return parse(raw);
 
     final urls = <String>[];
-    for (final e in (doc as Map)['urls'] as List) {
+    for (final e in doc['urls'] as List) {
       if (urls.length >= maxFollow) break;
       String u = '';
       if (e is Map) u = (e['url'] as String?)?.trim() ?? '';
@@ -146,7 +146,7 @@ class Subscription {
           continue;
         }
         var name = (m['name'] as String?)?.trim() ?? '';
-        if (name.isEmpty) name = uri!.host;
+        if (name.isEmpty) name = uri.host;
         final sep = api.contains('?') ? '&' : '?';
         out.add(SubSite(
           name: name,
