@@ -151,7 +151,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 注意：这里【不设】全局 user-agent/referrer。历史上设过全局浏览器 UA，
   /// 结果一批 CDN 对浏览器 UA 返回 HTML 引导页而不是视频流，mpv 报
   /// "Failed to recognize file format"（2026-12-15 真实回归）。请求头现在
-  /// 按「档位」逐次起播时随 Media.httpHeaders 传入，见 _profileHeaders。
+  /// 按「档位」逐次起播时随 Media.httpHeaders 传入，见 _playHeadersFor。
   Future<void> _tuneMpv() async {
     final platform = _player.platform;
     if (platform is! NativePlayer) return;
@@ -261,13 +261,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 当前生效的播放请求头(条目自带头 + 当前档位头)。切清晰度重开流时复用它。
   Map<String, String>? _playHeaders;
 
-  /// 请求头档位(按「历史上验证过能播」的顺序排):
-  /// 0 = 仅浏览器 UA —— 14:00 那个能播的包就是这组,治「见 libmpv UA 就 403」的 CDN;
-  /// 1 = 浏览器 UA + 源站 Referer —— 治「UA 和 Referer 两道关都查」的 CDN;
-  /// 2 = 什么都不加(mpv 原始行为)—— 治「见 Referer/浏览器 UA 就给 HTML
-  ///     防盗链引导页」的 CDN(2026-12-15 的 Failed to recognize file format
-  ///     回归就是这类:防盗链常见配置是 Referer 为空放行、非空不在白名单就拦)。
-  /// 起播失败时由 [_handlePlayError] 逐档降级重试,三档覆盖三种 CDN 脾气。
+  /// 请求头档位(按「起播命中率」从高到低排):
+  /// 0 = 什么都不加(仅条目自带头,mpv 原始行为)—— 2026-12-15 14:00 的包
+  ///     全靠这组播起了所有视频(用户次日再次确认「都能播」):绝大多数 CDN
+  ///     对「无伪装的 mpv」最宽容,这是回归后的基准档;
+  /// 1 = 浏览器 UA —— 治「见 libmpv UA 就 403」的 CDN(2026-12-15 15:46
+  ///     加全局 UA 伪装想解决的那批 403);
+  /// 2 = 浏览器 UA + 源站 Referer —— 治「UA、Referer 两道关都查」的 CDN。
+  /// (浏览器 UA 起手曾造成 Failed to recognize file format 回归:防盗链常见
+  /// 配置是 Referer 空放行、非空不在白名单就给 HTML 引导页,mpv 拿到网页
+  /// 自然认不出格式。2026-12-15 的回归就是全局 UA/Referer 惹的。)
+  /// 起播失败时由 [_handlePlayError] 逐档升级重试,三档覆盖三种 CDN 脾气。
   int _headerProfile = 0;
 
   static const _kBrowserUa =
@@ -277,10 +281,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final referer = _sourceReferer(item.sourceId);
     final Map<String, String> profile;
     switch (_headerProfile) {
-      case 0:
+      case 1:
         profile = {'User-Agent': _kBrowserUa};
         break;
-      case 1:
+      case 2:
         profile = {
           'User-Agent': _kBrowserUa,
           if (referer != null) 'Referer': referer,
