@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -8,6 +9,7 @@ import '../core/format.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
 import '../data/repository.dart';
+import '../data/source_health.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
 import '../widgets/media_card.dart';
@@ -20,11 +22,26 @@ class SourcesScreen extends StatefulWidget {
 }
 
 class _SourcesScreenState extends State<SourcesScreen> {
+  /// API 源健康度(打开本页时读一次):常挂的源一眼可见。
+  Map<String, SourceHealth> _health = const {};
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(SourceHealthStore.instance.loadAll().then((m) {
+      if (mounted) setState(() => _health = m);
+    }));
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('源')),
-      body: _SourcesBody(state: LibraryState.of(context), onAdd: _showAddSheet),
+      body: _SourcesBody(
+        state: LibraryState.of(context),
+        health: _health,
+        onAdd: _showAddSheet,
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _showAddSheet,
         icon: const Icon(Icons.add),
@@ -211,8 +228,9 @@ enum _AddKind { url, file, folder }
 // --------------------------------------------------------------------- list
 
 class _SourcesBody extends StatelessWidget {
-  const _SourcesBody({required this.state, required this.onAdd});
+  const _SourcesBody({required this.state, required this.health, required this.onAdd});
   final LibraryState state;
+  final Map<String, SourceHealth> health;
   final VoidCallback onAdd;
 
   @override
@@ -242,15 +260,17 @@ class _SourcesBody extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
       itemCount: state.sources.length,
       separatorBuilder: (_, __) => const SizedBox(height: 10),
-      itemBuilder: (_, i) => _SourceCard(source: state.sources[i], state: state),
+      itemBuilder: (_, i) =>
+          _SourceCard(source: state.sources[i], state: state, health: health),
     );
   }
 }
 
 class _SourceCard extends StatelessWidget {
-  const _SourceCard({required this.source, required this.state});
+  const _SourceCard({required this.source, required this.state, required this.health});
   final Source source;
   final LibraryState state;
+  final Map<String, SourceHealth> health;
 
   @override
   Widget build(BuildContext context) {
@@ -321,6 +341,12 @@ class _SourceCard extends StatelessWidget {
 
   String _subtitle() {
     final base = '${source.kind.label} · ${source.itemCount} 条';
+    // API 源显示健康度(搜索成功率/平均延迟):常挂的源一眼可见,
+    // 有数据时优先于「更新于」—— 对 API 源来说搜索好不好用更重要。
+    if (source.kind == SourceKind.api) {
+      final h = health[source.id];
+      if (h != null && (h.ok + h.fail) > 0) return '$base · ${h.label}';
+    }
     final upd = source.updatedAt;
     return upd == null ? base : '$base · 更新于 ${formatRelative(upd)}';
   }

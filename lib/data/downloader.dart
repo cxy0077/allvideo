@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../core/hls.dart';
 import '../models/models.dart';
+import 'quality.dart';
 import 'repository.dart';
 
 enum DownloadStatus { queued, downloading, done, canceled, error }
@@ -16,6 +19,9 @@ class DownloadTask {
     required this.title,
     required this.url,
     required this.destPath,
+    this.isHls = false,
+    this.poster,
+    this.headers = const {},
   });
 
   final String id;
@@ -23,12 +29,24 @@ class DownloadTask {
   final String url;
   final String destPath;
 
+  /// HLS 任务:received/total 计的是**分片数**,destPath 指向最终生成的
+  /// 本地播放列表;分片全存在它的同名目录里。
+  final bool isHls;
+
+  /// 恢复用的条目快照(海报/请求头):重启续传时要重建 MediaItem。
+  final String? poster;
+  final Map<String, String> headers;
+
   DownloadStatus status = DownloadStatus.queued;
   int received = 0;
 
-  /// -1 表示服务器没给 Content-Length
+  /// -1 = 服务器没给 Content-Length(直链)/还没解析出分片数(HLS)
   int total = -1;
   String? error;
+
+  /// 断点续传标记:只有重启恢复的任务置位。全新下载遇到同名文件一律
+  /// 从头重下 —— 避免「对已完整的文件发 Range」这种边界。
+  bool resumable = false;
 
   /// 注册进媒体库之后回调，让 UI 刷新（DownloadManager 自己不知道 LibraryState）
   Future<void> Function()? onRegistered;
@@ -45,10 +63,13 @@ class DownloadTask {
 
 /// 单条离线缓存管理器。
 ///
-/// 刻意做得很窄：一次一条、显式触发、只收直链文件。不做整站遍历、不做批量、
-/// 不做 HLS 逐段下载 —— 那几样不在这个 App 的职责里。
-/// 任务表纯内存；下载完成的文件会注册进媒体库（分组「离线缓存」），所以重启后
-/// 仍然能离线播，只是进度中的任务不恢复。
+/// 刻意做得很窄：一次一条、显式触发、不整站遍历、不批量。
+/// 两种形态:
+/// - 直链文件(mp4/mkv/...):单文件存盘,重启后未完成的任务会从 kv 恢复,
+///   按磁盘上的半成品大小发 Range 断点续传;
+/// - HLS(m3u8):解析播放列表逐段缓存到本地目录,拼一份本地 m3u8 入库;
+///   重启恢复时已下好的分片直接跳过。直播流和加密流不做(见 _runHls)。
+/// 下载完成的文件注册进媒体库（分组「离线缓存」），重启后仍然能离线播。
 class DownloadManager extends ChangeNotifier {
   DownloadManager._();
   static final DownloadManager instance = DownloadManager._();
@@ -97,18 +118,38 @@ class DownloadManager extends ChangeNotifier {
     final url = item.mediaUrl;
     if (taskFor(url) != null) return '已经在下载队列里了';
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      return '只能缓存网络直链，本地文件本来就在本机';
+      return '只能缓存网络地址，本地文件本来就在本机';
     }
-    // HLS 是播放清单不是文件，直接存下来离线也播不了，得逐段下载 —— v1 不做
-    if (url.toLowerCase().split('?').first.endsWith('.m3u8')) {
-      return 'HLS 流（.m3u8）是播放清单不是文件，暂不支持离线缓存；直链 mp4/mkv 可以';
-    }
+    final plain = url.toLowerCase().split('?').first;
+    final isHls = plain.endsWith('.m3u8') || plain.endsWith('.m3u');
 
     final dir = await _ensureDir();
     final id = stableItemId('download', url);
     // 后缀必须带 url 的特征：id 形如 'downlo-<hash>'，取前 6 位永远是 'downlo'，
     // 那样重启后的同名冲突避让就完全失效了
     final hashPart = id.substring(id.indexOf('-') + 1);
+
+    if (isHls) {
+      // HLS 的落盘单位是「一个目录」:目录名带 url 哈希,同 url 重下天然
+      // 覆盖同目录(已下好的分片直接跳过),不同 url 必不同目录,不抢道。
+      final base = p.basenameWithoutExtension(_fileName(item));
+      final dest = p.join(dir.path, '${base}_$hashPart', 'playlist.m3u8');
+      final t = DownloadTask(
+        id: id,
+        title: item.title,
+        url: url,
+        destPath: dest,
+        isHls: true,
+        poster: item.posterUrl,
+        headers: item.httpHeaders,
+      )..onRegistered = onRegistered;
+      tasks.insert(0, t);
+      notifyListeners();
+      unawaited(_persistPending(repo));
+      unawaited(_runHls(t, item, repo));
+      return null;
+    }
+
     var dest = p.join(dir.path, _fileName(item));
 
     // 同一条 url 重复下载：覆盖同一个文件，库里已有的行继续指向它、继续有效。
@@ -128,10 +169,17 @@ class DownloadManager extends ChangeNotifier {
       }
       dest = candidate;
     }
-    final t = DownloadTask(id: id, title: item.title, url: url, destPath: dest)
-      ..onRegistered = onRegistered;
+    final t = DownloadTask(
+      id: id,
+      title: item.title,
+      url: url,
+      destPath: dest,
+      poster: item.posterUrl,
+      headers: item.httpHeaders,
+    )..onRegistered = onRegistered;
     tasks.insert(0, t);
     notifyListeners();
+    unawaited(_persistPending(repo));
     unawaited(_run(t, item, repo));
     return null;
   }
@@ -152,20 +200,43 @@ class DownloadManager extends ChangeNotifier {
       t.status = DownloadStatus.downloading;
       notifyListeners();
 
+      // 断点续传:只有重启恢复的任务(且磁盘上真有半成品)才发 Range。
+      // 服务器不认 Range 会回 200,按整体重下 —— 结果仍然正确。
+      final file = File(t.destPath);
+      var have = 0;
+      if (t.resumable && await file.exists()) {
+        final len = await file.length();
+        // 半成品太小不值得续,直接重下
+        if (len >= 64 * 1024) have = len;
+      }
+
       final req = await client.getUrl(Uri.parse(t.url));
       req.headers.set(HttpHeaders.userAgentHeader,
           'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36');
       item.httpHeaders.forEach((k, v) => req.headers.set(k, v));
       req.followRedirects = true;
       req.maxRedirects = 5;
+      if (have > 0) req.headers.set(HttpHeaders.rangeHeader, 'bytes=$have-');
 
       final res = await req.close();
-      if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
+      if (res.statusCode != 200 && res.statusCode != 206) {
+        throw HttpException('HTTP ${res.statusCode}');
+      }
       // 用户在「连接窗口」里点了取消：到此为止，连文件都不建
       if (t.status == DownloadStatus.canceled) return;
-      t.total = res.contentLength;
 
-      final sink = File(t.destPath).openWrite();
+      final IOSink sink;
+      if (res.statusCode == 206) {
+        // 续传:追加写,把已有字节先入账(206 的 contentLength 是剩余量)
+        final remaining = res.contentLength;
+        t.received = have;
+        t.total = remaining > 0 ? have + remaining : -1;
+        sink = file.openWrite(mode: FileMode.append);
+      } else {
+        t.received = 0;
+        t.total = res.contentLength;
+        sink = file.openWrite();
+      }
       t._sink = sink;
 
       final completer = Completer<void>();
@@ -222,6 +293,7 @@ class DownloadManager extends ChangeNotifier {
 
       t.status = DownloadStatus.done;
       notifyListeners();
+      unawaited(_persistPending(repo));
 
       // 注册失败不该连累已经下好的文件：单独 try，文件留着、用户可手动删
       try {
@@ -256,13 +328,274 @@ class DownloadManager extends ChangeNotifier {
         t.error = '$e';
       }
       notifyListeners();
+      unawaited(_persistPending(repo));
     } finally {
       client.close(force: true);
       t._sub = null;
     }
   }
 
-  Future<void> cancel(String url) async {
+  // ------------------------------------------------------------------- HLS
+
+  /// HLS 离线缓存:拉播放列表(主列表选最高档)→ 拒掉直播/加密 →
+  /// 逐分片下载到 destPath 的同名目录 → 拼本地 m3u8 → 入库「离线缓存」。
+  ///
+  /// 重启恢复时重跑本函数,已下好的分片按文件存在性直接跳过 —— 接着下。
+  /// 诚实边界(v1 不做,给明确报错而不是瞎猜):
+  /// - 直播流(无 #EXT-X-ENDLIST):分片无限增长,离线没有意义;
+  /// - 加密流(#EXT-X-KEY 非 METHOD=NONE):纯 Dart 解 AES 不引新依赖不现实。
+  Future<void> _runHls(DownloadTask t, MediaItem item, Repository repo) async {
+    t.status = DownloadStatus.downloading;
+    notifyListeners();
+    try {
+      // 1) 播放列表本身(带上条目自带请求头 —— HLS 源普遍查 UA/Referer)
+      var mediaUrl = t.url;
+      var text = await StreamQuality.fetchPlaylistText(mediaUrl, headers: item.httpHeaders);
+      if (text == null) throw const HttpException('播放列表拉取失败');
+      if (t.status == DownloadStatus.canceled) return;
+      var pl = parseHlsPlaylist(text, baseUrl: mediaUrl);
+      if (pl == null) throw const FormatException('地址不是 HLS 播放列表');
+
+      // 2) 主列表 → 最高档位的媒体列表
+      if (pl.isMaster) {
+        final best = pl.best;
+        if (best == null) throw const FormatException('主播放列表里没有可用档位');
+        mediaUrl = best.url;
+        text = await StreamQuality.fetchPlaylistText(mediaUrl, headers: item.httpHeaders);
+        if (text == null) throw const HttpException('媒体播放列表拉取失败');
+        if (t.status == DownloadStatus.canceled) return;
+        pl = parseHlsPlaylist(text, baseUrl: mediaUrl);
+        if (pl == null || pl.isMaster) {
+          throw const FormatException('媒体播放列表解析失败');
+        }
+      }
+
+      // 3) 解析分片;直播/加密在此拦下
+      final m = _parseSegments(text, mediaUrl);
+      if (m == null) throw const FormatException('不是媒体播放列表(没有分片)');
+      if (m.live) {
+        throw const FormatException('直播流(没有 ENDLIST 标记)暂不支持离线缓存');
+      }
+      if (m.encrypted) {
+        throw const FormatException('该流启用了加密(AES),暂不支持离线缓存');
+      }
+      if (m.segments.isEmpty) throw const FormatException('播放列表里没有分片');
+
+      // 4) 逐分片下载(3 次重试,单分片失败不连坐整任务)
+      final dir = Directory(p.dirname(t.destPath));
+      await dir.create(recursive: true);
+      t.total = m.segments.length;
+      t.received = 0;
+      notifyListeners();
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+      try {
+        for (var i = 0; i < m.segments.length; i++) {
+          if (t.status == DownloadStatus.canceled) return;
+          final seg = m.segments[i];
+          final f = File(p.join(dir.path, _segName(i)));
+          // 断点续传:上次已下好的分片直接跳过
+          if (await f.exists() && await f.length() > 0) {
+            t.received++;
+            continue;
+          }
+          var lastErr = 'unknown';
+          var ok = false;
+          for (var attempt = 0; attempt < 3 && !ok; attempt++) {
+            if (t.status == DownloadStatus.canceled) return;
+            try {
+              final req = await client.getUrl(Uri.parse(seg.url));
+              req.headers.set(HttpHeaders.userAgentHeader,
+                  'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36');
+              item.httpHeaders.forEach((k, v) => req.headers.set(k, v));
+              req.followRedirects = true;
+              req.maxRedirects = 5;
+              final res = await req.close();
+              if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
+              final sink = f.openWrite();
+              await res.pipe(sink);
+              ok = true;
+            } catch (e) {
+              lastErr = '$e';
+              // 半截分片必须删:不删的话恢复时会被「存在且非空」误判成已下好
+              try {
+                await f.delete();
+              } catch (_) {}
+            }
+          }
+          if (!ok) throw HttpException('分片 $i 下载失败: $lastErr');
+          t.received++;
+          if (i % 5 == 0 || i == m.segments.length - 1) notifyListeners();
+        }
+      } finally {
+        client.close(force: true);
+      }
+      if (t.status == DownloadStatus.canceled) return;
+
+      // 5) 拼本地播放列表(相对地址,和分片同目录;mpv 已开 load-unsafe-playlist)
+      final buf = StringBuffer('#EXTM3U\n');
+      for (var i = 0; i < m.segments.length; i++) {
+        final dur = m.segments[i].durationSec ?? 4.0;
+        buf.write('#EXTINF:${dur.toStringAsFixed(3)},\n${_segName(i)}\n');
+      }
+      buf.write('#EXT-X-ENDLIST\n');
+      await File(t.destPath).writeAsString(buf.toString());
+
+      t.status = DownloadStatus.done;
+      notifyListeners();
+      unawaited(_persistPending(repo));
+
+      try {
+        await repo.upsertItems([
+          MediaItem(
+            id: t.id,
+            title: item.title,
+            mediaUrl: t.destPath,
+            sourceId: null,
+            posterUrl: item.posterUrl,
+            groupTitle: '离线缓存',
+            addedAt: DateTime.now().millisecondsSinceEpoch,
+          ),
+        ]);
+        await t.onRegistered?.call();
+      } catch (_) {}
+    } catch (e) {
+      // 取消/失败都把整个分片目录清掉:半套分片离线播不了,留着只是占地方
+      if (t.status != DownloadStatus.done) {
+        try {
+          await Directory(p.dirname(t.destPath)).delete(recursive: true);
+        } catch (_) {}
+      }
+      if (t.status != DownloadStatus.canceled) {
+        t.status = DownloadStatus.error;
+        t.error = '$e';
+      }
+      notifyListeners();
+      unawaited(_persistPending(repo));
+    }
+  }
+
+  static String _segName(int i) => 'seg_${i.toString().padLeft(5, '0')}.ts';
+
+  /// 媒体播放列表解析结果(分片 + 直播/加密标记)。
+  static _HlsMedia? _parseSegments(String text, String baseUrl) {
+    final lines = text.split(RegExp(r'\r?\n'));
+    final segs = <_HlsSeg>[];
+    var live = true; // 见到 ENDLIST 才是点播
+    var encrypted = false;
+    double? pendingDur;
+    var sawExtInf = false;
+    for (final raw in lines) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      if (line.startsWith('#EXTINF')) {
+        sawExtInf = true;
+        final v = line.substring(line.indexOf(':') + 1).split(',').first.trim();
+        pendingDur = double.tryParse(v);
+        continue;
+      }
+      if (line.startsWith('#EXT-X-ENDLIST')) {
+        live = false;
+        continue;
+      }
+      if (line.startsWith('#EXT-X-KEY')) {
+        // METHOD=NONE 是「显式声明不加密」,其余(AES-128/SAMPLE-AES/…)都算加密
+        if (!line.contains('METHOD=NONE')) encrypted = true;
+        continue;
+      }
+      if (line.startsWith('#')) continue;
+      // 非注释行 = 分片地址(绝对或相对,统一解析成绝对)
+      segs.add(_HlsSeg(
+        url: Uri.parse(baseUrl).resolve(line).toString(),
+        durationSec: pendingDur,
+      ));
+      pendingDur = null;
+    }
+    if (!sawExtInf) return null; // 没有 EXTINF:不是媒体播放列表
+    return _HlsMedia(segs, live, encrypted);
+  }
+
+  // ------------------------------------------------------------- 持久化/恢复
+
+  static const _kPendingKey = 'download_tasks_pending';
+
+  /// 未完成任务落 kv(队列态的才存:完成/取消/出错的都清出去)。
+  /// 供 [restore] 在下次启动时接续 —— 直链按半成品文件续传,HLS 按分片跳过。
+  Future<void> _persistPending(Repository repo) async {
+    try {
+      final pending = tasks
+          .where((t) =>
+              t.status == DownloadStatus.queued || t.status == DownloadStatus.downloading)
+          .map((t) => {
+                'id': t.id,
+                'title': t.title,
+                'url': t.url,
+                'dest': t.destPath,
+                'hls': t.isHls,
+                'poster': t.poster,
+                'headers': t.headers.isEmpty ? null : jsonEncode(t.headers),
+              })
+          .toList();
+      await repo.setSetting(_kPendingKey, jsonEncode(pending));
+    } catch (_) {
+      // 持久化失败不影响下载本身,大不了下次重启重下
+    }
+  }
+
+  /// App 启动时恢复上次没下完的任务。main() 调用;恢复的任务
+  /// [DownloadTask.resumable] = true(直链会发 Range 续传)。
+  Future<void> restore(Repository repo, {Future<void> Function()? onRegistered}) async {
+    try {
+      final raw = await repo.getSetting(_kPendingKey);
+      if (raw == null || raw.isEmpty) return;
+      final list = jsonDecode(raw);
+      if (list is! List) return;
+      for (final e in list) {
+        if (e is! Map) continue;
+        final url = (e['url'] ?? '').toString();
+        final dest = (e['dest'] ?? '').toString();
+        if (url.isEmpty || dest.isEmpty) continue;
+        if (taskFor(url) != null) continue;
+        final poster = (e['poster'] ?? '').toString();
+        final t = DownloadTask(
+          id: (e['id'] ?? '').toString().isEmpty
+              ? stableItemId('download', url)
+              : (e['id'] ?? '').toString(),
+          title: (e['title'] ?? '').toString(),
+          url: url,
+          destPath: dest,
+          isHls: e['hls'] == true,
+          poster: poster.isEmpty ? null : poster,
+          headers: _decodeHeaders(e['headers']),
+        )
+          ..resumable = true
+          ..onRegistered = onRegistered;
+        tasks.add(t); // 恢复的排在队尾,不打断新任务的位置
+        final item = MediaItem(
+          id: t.id,
+          title: t.title,
+          mediaUrl: t.url,
+          posterUrl: t.poster,
+          httpHeaders: t.headers,
+        );
+        unawaited(t.isHls ? _runHls(t, item, repo) : _run(t, item, repo));
+      }
+      if (tasks.isNotEmpty) notifyListeners();
+      await _persistPending(repo);
+    } catch (_) {
+      // kv 存坏了就当没有待恢复任务
+    }
+  }
+
+  static Map<String, String> _decodeHeaders(Object? raw) {
+    if (raw is! String || raw.isEmpty) return const {};
+    try {
+      final m = jsonDecode(raw);
+      if (m is Map) return m.map((k, v) => MapEntry(k.toString(), v.toString()));
+    } catch (_) {}
+    return const {};
+  }
+
+  Future<void> cancel(String url, {Repository? repo}) async {
     final t = taskFor(url);
     if (t == null) return;
     t.status = DownloadStatus.canceled;
@@ -272,7 +605,14 @@ class DownloadManager extends ChangeNotifier {
     // 只 cancel 订阅不会触发 onDone，不唤醒的话 _run 永远悬在 await 上、漏掉 HttpClient
     final c = t._completer;
     if (c != null && !c.isCompleted) c.complete();
+    if (t.isHls) {
+      // HLS 取消:半套分片离线播不了,清掉整个分片目录
+      try {
+        await Directory(p.dirname(t.destPath)).delete(recursive: true);
+      } catch (_) {}
+    }
     notifyListeners();
+    if (repo != null) unawaited(_persistPending(repo));
   }
 
   /// 删除已缓存的文件，并把库里那条也移除。
@@ -285,13 +625,34 @@ class DownloadManager extends ChangeNotifier {
             (t.destPath == item.mediaUrl || t.url == item.mediaUrl) &&
             (t.status == DownloadStatus.queued || t.status == DownloadStatus.downloading))
         .toList()) {
-      await cancel(t.url);
+      await cancel(t.url, repo: repo);
     }
     try {
-      await File(item.mediaUrl).delete();
+      if (p.extension(item.mediaUrl).toLowerCase() == '.m3u8' &&
+          await isLocalCachePath(item.mediaUrl)) {
+        // HLS 缓存:删的是整个分片目录 —— 光删 playlist.m3u8 会留一堆 .ts 孤儿
+        await Directory(p.dirname(item.mediaUrl)).delete(recursive: true);
+      } else {
+        await File(item.mediaUrl).delete();
+      }
     } catch (_) {}
     tasks.removeWhere((t) => t.destPath == item.mediaUrl || t.url == item.mediaUrl);
     await repo.deleteItem(item.id);
     notifyListeners();
   }
+}
+
+/// 媒体播放列表里的一个分片。
+class _HlsSeg {
+  const _HlsSeg({required this.url, this.durationSec});
+  final String url;
+  final double? durationSec;
+}
+
+/// [_parseSegments] 的产物:分片清单 + 直播/加密标记。
+class _HlsMedia {
+  const _HlsMedia(this.segments, this.live, this.encrypted);
+  final List<_HlsSeg> segments;
+  final bool live;
+  final bool encrypted;
 }

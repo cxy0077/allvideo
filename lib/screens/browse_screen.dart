@@ -1293,7 +1293,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
       messenger.showSnackBar(const SnackBar(content: Text('还没有可备份的源')));
       return;
     }
-    final json = SourceBackup.encode(sources);
+    final json = SourceBackup.encode(sources, state.items);
     final path = await SourceBackup.saveToDisk(json);
     if (!mounted) return;
     if (path != null) {
@@ -1312,8 +1312,8 @@ class _BrowseScreenState extends State<BrowseScreen> {
     ));
   }
 
-  /// 从备份文件恢复源。读出来不是本 App 的备份格式时,
-  /// 当作 TVBox 订阅转给 [_importSubscription](预填进粘贴框)。
+  /// 从备份文件恢复(源 + 收藏/进度/历史)。读出来不是本 App 的备份
+  /// 格式时,当作 TVBox 订阅转给 [_importSubscription](预填进粘贴框)。
   Future<void> _restoreBackup() async {
     final messenger = ScaffoldMessenger.of(context);
     messenger.showSnackBar(const SnackBar(
@@ -1326,8 +1326,8 @@ class _BrowseScreenState extends State<BrowseScreen> {
     final t = text?.trim() ?? '';
     if (t.isEmpty) return; // 用户取消选择
 
-    final list = SourceBackup.tryDecode(t);
-    if (list == null) {
+    final data = SourceBackup.tryDecode(t);
+    if (data == null) {
       messenger.showSnackBar(const SnackBar(
         content: Text('不是 AllVideo 备份文件,转入订阅导入流程'),
         duration: Duration(seconds: 3),
@@ -1337,42 +1337,42 @@ class _BrowseScreenState extends State<BrowseScreen> {
     }
 
     final state = LibraryState.of(context, listen: false);
-    var api = 0;
-    var m3u = 0;
-    var skipped = 0;
-    final existing = state.sources.map((s) => s.location).toSet();
-    for (final b in list) {
-      if (b.location.isEmpty || existing.contains(b.location)) {
-        skipped++;
-        continue;
-      }
-      if (b.kind == SourceKind.api.name) {
-        await state.addApiSource(
-          name: b.name,
-          baseUrl: b.location,
-          config: ApiSourceConfig.decode(b.configJson),
-        );
-        api++;
-      } else if (b.kind == SourceKind.m3u.name) {
-        final r = await state.importUrl(b.name, b.location);
-        if (r.ok) {
-          m3u++;
-        } else {
-          skipped++;
-        }
-      } else {
-        skipped++;
-      }
+    // 备份里的源 -> Source 模型:v2 带原始 id(条目挂靠全靠它对上),
+    // v1 没有就现场生成。folder 源的路径是设备相关的,恢复不了,跳过。
+    final sources = <Source>[];
+    for (final b in data.sources) {
+      if (b.location.isEmpty || b.kind == SourceKind.folder.name) continue;
+      sources.add(Source(
+        id: b.id.isEmpty ? newId() : b.id,
+        name: b.name,
+        kind: SourceKind.parse(b.kind),
+        location: b.location,
+        addedAt: b.addedAt > 0 ? b.addedAt : DateTime.now().millisecondsSinceEpoch,
+        configJson: b.configJson,
+      ));
     }
-    await state.reloadSources();
+    final remap = await state.restoreSources(sources);
+
+    // 新插回的播放列表源顺手拉一次内容;联网失败不挡恢复
+    //(用户之后可在源管理里手动刷新)。
+    var m3uOk = 0;
+    for (final s in sources) {
+      if (s.kind != SourceKind.m3u) continue;
+      if (remap[s.id] != s.id) continue; // 已存在的老源,内容本来就在
+      final r = await state.refresh(s);
+      if (r.ok) m3uOk++;
+    }
+
+    final nItems = await state.restoreBackupItems(data.items, remap);
     if (!mounted) return;
     setState(() {
       _clearSearchResults();
       _resetCat();
     });
     messenger.showSnackBar(SnackBar(
-      content: Text('恢复完成:$api 个 API 源、$m3u 个播放列表'
-          '${skipped > 0 ? ';$skipped 个跳过(已存在/文件夹源/拉取失败)' : ''}'),
+      content: Text('恢复完成:${sources.length} 个源'
+          '${m3uOk > 0 ? '(其中 $m3uOk 个播放列表已重新拉取)' : ''}、'
+          '$nItems 条收藏/进度已合并'),
       duration: const Duration(seconds: 6),
     ));
   }

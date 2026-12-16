@@ -379,6 +379,100 @@ class Repository {
 
   // ------------------------------------------------------------- quick adds
 
+  /// 全量备份恢复:把备份里的源**按原始 id** 原样插回 —— 条目的 source_id
+  /// 才能对得上(常规添加走 newId(),id 对不上条目就成孤儿)。
+  /// 已有同 id、或同 location 的源跳过(后者返回 老id->现id 的映射,
+  /// 恢复条目时把挂靠一起改过去)。
+  Future<Map<String, String>> restoreSources(List<Source> sources) async {
+    final db = await _db;
+    final byId = <String, bool>{
+      for (final r in await db.query('sources', columns: ['id'])) (r['id'] as String): true,
+    };
+    final byLoc = <String, String>{
+      for (final r in await db.query('sources', columns: ['id', 'location']))
+        (r['location'] as String): (r['id'] as String),
+    };
+    final remap = <String, String>{};
+    for (final s in sources) {
+      if (byId.containsKey(s.id)) {
+        remap[s.id] = s.id;
+        continue;
+      }
+      final existing = byLoc[s.location];
+      if (existing != null) {
+        remap[s.id] = existing;
+        continue;
+      }
+      try {
+        await db.insert('sources', s.toMap(), conflictAlgorithm: ConflictAlgorithm.ignore);
+        remap[s.id] = s.id;
+      } catch (_) {
+        // 单条失败不挡整批
+      }
+    }
+    return remap;
+  }
+
+  /// 全量备份恢复:条目合并回库。已存在的取「更远」的进度 / 更新的时间 /
+  /// 并集的收藏(在旧库上恢复也不丢任何一边);不存在的直接插入。
+  /// [sourceRemap] 是 [restoreSources] 的返回:源 id 对不上时改挂;
+  /// 源彻底不在了就挂 null(条目本身仍可播,只是换源兜底失效)。
+  /// 返回恢复成功的条数。
+  Future<int> restoreItems(List<MediaItem> items, Map<String, String> sourceRemap) async {
+    final db = await _db;
+    var n = 0;
+    for (final it in items) {
+      try {
+        final sid = it.sourceId == null ? null : sourceRemap[it.sourceId];
+        final item = sid == it.sourceId ? it : _reSource(it, sid);
+        final rows = await db.query('items', where: 'id = ?', whereArgs: [item.id], limit: 1);
+        if (rows.isEmpty) {
+          await db.insert('items', item.toMap(), conflictAlgorithm: ConflictAlgorithm.ignore);
+          n++;
+          continue;
+        }
+        final cur = MediaItem.fromMap(rows.first);
+        final takeBackup = it.progressMs > cur.progressMs;
+        await db.update(
+          'items',
+          {
+            'progress_ms': takeBackup ? it.progressMs : cur.progressMs,
+            'duration_ms': takeBackup ? it.durationMs : cur.durationMs,
+            'last_played_at': (it.lastPlayedAt ?? 0) > (cur.lastPlayedAt ?? 0)
+                ? it.lastPlayedAt
+                : cur.lastPlayedAt,
+            'play_count': it.playCount > cur.playCount ? it.playCount : cur.playCount,
+            'favorite': (it.favorite || cur.favorite) ? 1 : 0,
+          },
+          where: 'id = ?',
+          whereArgs: [item.id],
+        );
+        n++;
+      } catch (_) {
+        // 单条失败不挡整批
+      }
+    }
+    return n;
+  }
+
+  /// MediaItem 没提供 sourceId 的 copyWith,恢复挂靠时手工重建。
+  MediaItem _reSource(MediaItem it, String? sid) => MediaItem(
+        id: it.id,
+        title: it.title,
+        mediaUrl: it.mediaUrl,
+        sourceId: sid,
+        posterUrl: it.posterUrl,
+        groupTitle: it.groupTitle,
+        durationHint: it.durationHint,
+        addedAt: it.addedAt,
+        favorite: it.favorite,
+        progressMs: it.progressMs,
+        durationMs: it.durationMs,
+        lastPlayedAt: it.lastPlayedAt,
+        playCount: it.playCount,
+        httpHeaders: it.httpHeaders,
+      );
+
   /// 添加一个自定义 API 源。配置（搜索/详情模板、手动映射）序列化进 config 列。
   Future<Source> addApiSource({
     required String name,

@@ -6,7 +6,6 @@ import '../data/downloader.dart';
 import '../models/models.dart';
 import '../screens/player_screen.dart';
 import '../state/library_state.dart';
-import 'share_link.dart' show webPlayerShareLinkProbed;
 
 /// 选本地视频文件并入库 —— 片库页的 FAB 和「我的」页入口共用同一份逻辑,
 /// 两处各自实现会越改越歪(进度提示/入库/刷新的细节容易不同步)。
@@ -42,9 +41,6 @@ Future<void> openPlayer(BuildContext context, List<MediaItem> items, int index) 
   await LibraryState.of(context, listen: false).reloadItems();
 }
 
-// webPlayerShareLink 已挪到 core/share_link.dart(播放页也要用,
-// 放这里会跟 player_screen 形成循环 import)。
-
 /// 长按条目弹出的操作菜单。
 Future<void> showItemActions(BuildContext context, MediaItem item) async {
   final state = LibraryState.of(context, listen: false);
@@ -79,7 +75,7 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
             ListTile(
               leading: const Icon(Icons.download_for_offline_outlined),
               title: const Text('下载到本地'),
-              subtitle: const Text('单条直链文件；HLS 流不支持',
+              subtitle: const Text('直链存整个文件；HLS(m3u8)逐段缓存',
                   style: TextStyle(fontSize: 12, color: Colors.white38)),
               onTap: () => Navigator.of(ctx).pop(_ItemAction.download),
             ),
@@ -107,13 +103,6 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
             onTap: () => Navigator.of(ctx).pop(_ItemAction.copy),
           ),
           ListTile(
-            leading: const Icon(Icons.ios_share),
-            title: const Text('分享网页播放链接'),
-            subtitle: const Text('复制一个浏览器打开即看的链接',
-                style: TextStyle(fontSize: 12, color: Colors.white38)),
-            onTap: () => Navigator.of(ctx).pop(_ItemAction.shareWeb),
-          ),
-          ListTile(
             leading: const Icon(Icons.delete_outline, color: Color(0xFFFF6B6B)),
             title: const Text('从库里移除', style: TextStyle(color: Color(0xFFFF6B6B))),
             onTap: () => Navigator.of(ctx).pop(_ItemAction.remove),
@@ -139,7 +128,7 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
     );
     messenger.showSnackBar(SnackBar(content: Text(err ?? '开始缓存：${item.title}')));
   } else if (action == _ItemAction.cancelDownload) {
-    await dm.cancel(item.mediaUrl);
+    await dm.cancel(item.mediaUrl, repo: state.repository);
   } else if (action == _ItemAction.deleteCache) {
     await dm.deleteCache(item, state.repository);
     await state.reloadItems();
@@ -150,17 +139,6 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
   } else if (action == _ItemAction.copy) {
     await Clipboard.setData(ClipboardData(text: item.mediaUrl));
     messenger.showSnackBar(const SnackBar(content: Text('地址已复制')));
-  } else if (action == _ItemAction.shareWeb) {
-    // 扩展名认不出的地址要先探测(最多 8s),给个「正在生成」的过渡提示
-    messenger.showSnackBar(const SnackBar(
-      content: Text('正在生成分享链接…'),
-      duration: Duration(seconds: 10),
-    ));
-    final link = await webPlayerShareLinkProbed(item.mediaUrl);
-    await Clipboard.setData(ClipboardData(text: link));
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-        const SnackBar(content: Text('链接已复制，发给任何人，浏览器打开即看')));
   } else if (action == _ItemAction.remove) {
     // 缓存条目连文件一起删，别留孤儿文件占空间
     if (isCache) {
@@ -172,4 +150,4 @@ Future<void> showItemActions(BuildContext context, MediaItem item) async {
   }
 }
 
-enum _ItemAction { fav, clear, copy, shareWeb, remove, download, cancelDownload, deleteCache }
+enum _ItemAction { fav, clear, copy, remove, download, cancelDownload, deleteCache }

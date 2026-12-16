@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -9,7 +10,6 @@ import '../core/episode.dart';
 import '../core/format.dart';
 import '../core/hls.dart';
 import '../core/llm_defaults.dart';
-import '../core/share_link.dart' show webPlayerShareLinkProbed;
 import '../core/theme.dart';
 import '../data/aggregator.dart';
 import '../data/api_client.dart';
@@ -17,6 +17,7 @@ import '../data/llm_chat.dart';
 import '../data/llm_mapper.dart';
 import '../data/quality.dart';
 import '../data/repository.dart';
+import '../data/source_health.dart';
 import '../data/subtitles.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
@@ -58,6 +59,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 换源只在这个列表里找候选，播放中增删源不会半途改变行为。
   late List<Source> _apiSources;
 
+  /// 源健康度快照(进页时读一次)。换源候选按它排序:成功率高的先试。
+  Map<String, SourceHealth> _health = const {};
+
   /// 换源搜索/切换进行中，盖一层转圈防重复触发。
   bool _switching = false;
 
@@ -83,6 +87,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Tracks _tracks = const Tracks();
   double _rate = 1.0;
   double _volume = 100;
+
+  /// 长按临时 2× 生效中(手势层置位,松开复位回用户自选的 [_rate])。
+  bool _speedHold = false;
+
+  /// 手动字幕延迟(毫秒;正=延后,负=提前)。切集/换源/切清晰度重开流后
+  /// mpv 会把 sub-delay 重置回 0,所以存字段、每次 _open 后重放。
+  int _subDelayMs = 0;
 
   /// 全局字幕开关（kv 'subtitles_enabled' 持久化，默认开）。
   /// 与「字幕轨」单次选择的区别：开关在每次起播后都压掉字幕轨，
@@ -114,6 +125,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _autoplayNext = state.autoplayNext;
     _resumeThresholdSec = state.resumeThresholdSec;
     _apiSources = state.apiSources;
+
+    // 健康度快照异步读一次,换源候选排序用
+    unawaited(SourceHealthStore.instance.loadAll().then((m) {
+      if (mounted) setState(() => _health = m);
+    }));
 
     _controller = VideoController(_player);
     _bind();
@@ -167,6 +183,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _bind() {
     _subs.add(_player.stream.position.listen((p) {
       if (_scrubbing || !mounted) return;
+      // 位置动了 = 没卡死,看门狗撤岗
+      if (_stallTimer != null && p != _stallPosAtStart) {
+        _stallTimer?.cancel();
+        _stallTimer = null;
+      }
       setState(() => _position = p);
     }));
     _subs.add(_player.stream.duration.listen((d) {
@@ -177,10 +198,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (!mounted) return;
       setState(() => _playing = v);
     }));
-    _subs.add(_player.stream.buffering.listen((v) {
-      if (!mounted) return;
-      setState(() => _buffering = v);
-    }));
+    _subs.add(_player.stream.buffering.listen(_onBuffering));
     _subs.add(_player.stream.tracks.listen((t) {
       if (!mounted) return;
       setState(() => _tracks = t);
@@ -252,6 +270,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 链路对选项保留没有承诺,每集补一刀最稳。
       await _player.setSubtitleTrack(SubtitleTrack.no());
     }
+
+    // 重开流后 mpv 会把 sub-delay 重置,按记住的值重放
+    if (_subDelayMs != 0) unawaited(_applySubDelay());
 
     await _repo.markPlaying(item.id);
     _restartSaveTimer();
@@ -433,6 +454,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _saveTimer?.cancel();
     _hideTimer?.cancel();
     _flashTimer?.cancel();
+    _stallTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
     }
@@ -583,6 +605,23 @@ class _PlayerScreenState extends State<PlayerScreen> {
           _togglePlay();
         }
       },
+      // 长按临时 2×:按住快看、松开回原速 —— 手机追剧最顺手的快进方式。
+      // 松开恢复 _rate(用户自选的倍速),而不是硬回 1×。
+      onLongPressStart: (_) {
+        if (_items.isEmpty) return;
+        setState(() => _speedHold = true);
+        _player.setRate(2.0);
+      },
+      onLongPressEnd: (_) {
+        if (!_speedHold) return;
+        setState(() => _speedHold = false);
+        _player.setRate(_rate);
+      },
+      onLongPressCancel: () {
+        if (!_speedHold) return;
+        setState(() => _speedHold = false);
+        _player.setRate(_rate);
+      },
       onVerticalDragUpdate: (d) {
         // 右半屏调音量，左半屏留给系统亮度（App 层改不了，就不抢这个手势了）
         final w = MediaQuery.of(context).size.width;
@@ -596,6 +635,89 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _setVolume(double v) {
     setState(() => _volume = v);
     _player.setVolume(v);
+  }
+
+  /// 卡顿看门狗:播到一半开始转圈超过 12 秒且位置纹丝不动 → 弹一条
+  /// 可点的「换源」提示条。不自动切 —— 播到一半的错交给人是既有红线,
+  /// 但把按钮送到手指边,省得去顶栏找。
+  /// (起播阶段的卡有 _handlePlayError 的换头/换源兜底,不归这里管。)
+  Timer? _stallTimer;
+  Duration _stallPosAtStart = Duration.zero;
+
+  void _onBuffering(bool v) {
+    if (!mounted) return;
+    setState(() => _buffering = v);
+    if (v && _position > Duration.zero && !_isLive) {
+      _stallPosAtStart = _position;
+      _stallTimer?.cancel();
+      _stallTimer = Timer(const Duration(seconds: 12), () {
+        if (!mounted || _switching || !_buffering) return;
+        if (_position != _stallPosAtStart) return; // 又动起来了
+        _showStallHint();
+      });
+    } else {
+      _stallTimer?.cancel();
+      _stallTimer = null;
+    }
+  }
+
+  void _showStallHint() {
+    if (!_canSwitch) {
+      _showFlash('画面卡住了:等网络恢复,或退出重进这一集');
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: const Text('画面卡住超过 12 秒,换个源继续看这一集?'),
+      duration: const Duration(seconds: 10),
+      action: SnackBarAction(label: '换源', onPressed: _switchSource),
+    ));
+  }
+
+  String _subDelayMsLabel() {
+    final v = _subDelayMs / 1000;
+    return '${v >= 0 ? '+' : ''}${v.toStringAsFixed(1)}s';
+  }
+
+  /// 字幕延迟微调:字幕快了点「延后」,慢了点「提前」。
+  /// mpv 的 sub-delay 单位是秒;正=延后,负=提前。
+  Future<void> _bumpSubDelay(int deltaMs) async {
+    _subDelayMs += deltaMs;
+    await _applySubDelay();
+    if (!mounted) return;
+    _showFlash(_subDelayMs == 0 ? '字幕延迟已重置' : '字幕延迟 ${_subDelayMsLabel()}');
+  }
+
+  Future<void> _applySubDelay() async {
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+    try {
+      await platform.setProperty('sub-delay', (_subDelayMs / 1000).toString());
+    } catch (_) {
+      // 个别版本属性名不存在:静默,字幕照播,只是延迟调不动
+    }
+  }
+
+  /// 从本地文件挂字幕(.srt/.ass/.ssa):和在线字幕同一条
+  /// setSubtitleTrack(uri) 路径,挂上后仍可用「字幕轨」菜单切回内嵌轨。
+  Future<void> _pickSubtitleFile() async {
+    final r = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['srt', 'ass', 'ssa'],
+    );
+    final p = r?.files.single.path;
+    if (p == null || !mounted) return;
+    try {
+      await _player.setSubtitleTrack(SubtitleTrack.uri(p));
+    } catch (_) {
+      if (mounted) _showFlash('字幕加载失败');
+      return;
+    }
+    // 手动挂字幕 = 想开字幕:同步全局开关,和在线字幕的口径一致
+    if (!_subsEnabled) {
+      if (mounted) setState(() => _subsEnabled = true);
+      unawaited(_repo.setBool('subtitles_enabled', true));
+    }
+    if (mounted) _showFlash('已挂载本地字幕');
   }
 
   /// 全局字幕开关：立即生效并持久化（kv 'subtitles_enabled'），
@@ -717,20 +839,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ),
             ),
             _iconButton(Icons.speed, () => _pickRate(), tooltip: '倍速 $_rate×'),
-            // 分享:复制一个「浏览器打开即看」的链接(微信里粘贴给谁都能看)。
-            // 看到一半随手分享是最自然的时机,放顶栏而不是藏进长按菜单。
-            // 扩展名认不出的地址要先探测是不是 HLS(最多 8s),期间 flash 提示。
-            IconButton(
-              tooltip: '分享播放链接',
-              onPressed: () async {
-                _showFlash('正在生成链接…');
-                final link = await webPlayerShareLinkProbed(_current.mediaUrl);
-                await Clipboard.setData(ClipboardData(text: link));
-                if (!mounted) return;
-                _showFlash('链接已复制，浏览器打开即看');
-              },
-              icon: const Icon(Icons.ios_share, color: Colors.white),
-            ),
             PopupMenuButton<String>(
               tooltip: '轨道',
               color: const Color(0xFF1B1B22),
@@ -746,6 +854,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   _pickTrack(isSubtitle: false);
                 } else if (v == 'online') {
                   _onlineSubtitles();
+                } else if (v == 'file') {
+                  _pickSubtitleFile();
+                } else if (v == 'delay-') {
+                  _bumpSubDelay(-500);
+                } else if (v == 'delay+') {
+                  _bumpSubDelay(500);
+                } else if (v == 'delay0') {
+                  _bumpSubDelay(-_subDelayMs);
                 }
               },
               itemBuilder: (_) => [
@@ -767,6 +883,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 const PopupMenuItem(
                     value: 'online',
                     child: Text('在线字幕…', style: TextStyle(color: Colors.white))),
+                const PopupMenuItem(
+                    value: 'file',
+                    child: Text('从文件挂字幕…', style: TextStyle(color: Colors.white))),
+                // 字幕不同步是高频小痛点:±0.5s 微调,当前值跟在文案里
+                PopupMenuItem(
+                  value: 'delay-',
+                  child: Text(
+                      '字幕提前 0.5 秒${_subDelayMs != 0 ? '(当前 ${_subDelayMsLabel()})' : ''}',
+                      style: const TextStyle(color: Colors.white)),
+                ),
+                PopupMenuItem(
+                  value: 'delay+',
+                  child: Text(
+                      '字幕延后 0.5 秒${_subDelayMs != 0 ? '(当前 ${_subDelayMsLabel()})' : ''}',
+                      style: const TextStyle(color: Colors.white)),
+                ),
+                if (_subDelayMs != 0)
+                  const PopupMenuItem(
+                      value: 'delay0',
+                      child: Text('重置字幕延迟', style: TextStyle(color: Colors.white38))),
               ],
             ),
             // 清晰度：先探测当前流，多档 HLS 才弹选择。顶栏在 Stack 里排在
@@ -1449,18 +1585,38 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 已为哪条条目自动换过源(一次),防止同一条目的多个报错事件触发连环切换。
   String? _autoTriedKey;
 
-  /// 播放失败时自动找其它源播同一集 —— 「保证能看」的核心兜底。
+  /// 本次会话是否已试过「重解析本源」。播放页一次 —— 重解析拿到新地址后,
+  /// 新条目如果再失败会自然走「换其它源」的兜底,不会绕回来死循环。
+  bool _autoReResolved = false;
+
+  /// 播放失败时的自动兜底,按成本从低到高:
+  ///
+  /// ① 重解析本源(_handlePlayError 换完请求头之后才到这)—— 大量
+  ///    "Failed to recognize file format / 403" 的真实原因是播放地址
+  ///    过期(采集站链接常带时效签名),源本身还活着。按剧名回本源搜
+  ///    一次拿新地址,拿到就原源重开;单源用户也能受益;
+  /// ② 换其它源找同一集(老逻辑)。
   /// 触发条件(全部满足才动):
-  /// - 不在切换中、当前是 API 来源且还有别的源可试;
-  /// - 位置还是 0(= 起播就没成功;播到一半的错交给人);
-  /// - 这条条目还没自动试过。
+  /// - 不在切换中、位置还是 0(= 起播就没成功;播到一半的错交给人);
+  /// - ②还要求:当前是 API 来源、还有别的源可试、这条条目没自动试过。
   /// 选择策略:排除试过的源,集数匹配置信度高的优先;拿不准集数时绝不瞎猜
   /// (中止自动流程,回到错误页让人手动选),这是沿用 [Aggregator.matchEpisode]
   /// 的既有红线。
   Future<void> _maybeAutoFailover() async {
     if (_switching || _items.isEmpty) return;
-    if (_current.sourceId == null || _apiSources.length <= 1) return;
     if (_position != Duration.zero) return; // 已经播起来了,不折腾
+
+    // ① 先重解析本源(比换源便宜,而且保住「本源优先」的线路习惯)
+    if (!_autoReResolved && _current.sourceId != null) {
+      _autoReResolved = true;
+      _showFlash('播放失败，尝试重新解析地址…');
+      // 给 mpv 一点收尾时间,flash 也得以显示;期间用户手动操作了就不插手
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      if (!mounted || _error == null || _switching || _position != Duration.zero) return;
+      if (await _reResolveCurrentSource()) return; // 已切到新地址重开
+    }
+
+    if (_current.sourceId == null || _apiSources.length <= 1) return;
     final key = _current.id;
     if (_autoTriedKey == key) return;
     _autoTriedKey = key;
@@ -1474,14 +1630,94 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _switchSource(auto: true);
   }
 
+  /// 「重解析本源」:播放地址可能只是过期了 —— 按剧名回当前源搜一遍,
+  /// 集数对得上的候选走 [_switchTo](集数对齐/进度迁移/重开一条龙)。
+  /// 地址没变化、搜不到或集数对不上时返回 false,继续走换其它源的兜底。
+  Future<bool> _reResolveCurrentSource() async {
+    final sourceId = _current.sourceId;
+    if (sourceId == null) return false;
+    Source? src;
+    for (final s in _apiSources) {
+      if (s.id == sourceId) src = s;
+    }
+    if (src == null) return false;
+
+    // 和换源同一条搜索路径:剥掉「 · 」线路后缀,拿剧名搜
+    final info = parseEpisode(_current.title);
+    final query = ((info?.seriesName ?? _current.title))
+        .replaceAll('·', ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (query.isEmpty) return false;
+
+    List<SourceOutcome> outcomes;
+    try {
+      // 单源搜索,超时比聚合宽一点(它一个人扛全部等待时间)
+      outcomes = await Aggregator.searchAll([src], query)
+          .timeout(Aggregator.searchTimeout + const Duration(seconds: 3));
+    } catch (_) {
+      return false;
+    }
+    if (!mounted) return false;
+
+    final cands = Aggregator.sameSeries(outcomes, _current.title);
+    if (cands.isEmpty) return false;
+
+    // 集数对得上的候选里挑置信度最高的;none 一律不碰 —— 重解析也绝不猜集
+    SourcedMedia? best;
+    PlayMatch? bestMatch;
+    for (final c in cands) {
+      final m = Aggregator.matchEpisode(
+        currentTitle: _current.title,
+        currentIndex: _index,
+        currentListLen: _items.length,
+        candidate: c.media,
+      );
+      if (m.confidence == MatchConfidence.none) continue;
+      // enum 顺序 high(0) > medium(1) > none(2),数值小 = 置信度高
+      if (bestMatch == null || m.confidence.index < bestMatch.confidence.index) {
+        best = c;
+        bestMatch = m;
+        if (m.confidence == MatchConfidence.high) break;
+      }
+    }
+    if (best == null || bestMatch == null) return false;
+
+    // 新旧地址必须真的不一样 —— 一样说明不是过期问题,原地重开毫无意义
+    if (bestMatch.index < 0 || bestMatch.index >= best.media.plays.length) return false;
+    if (best.media.plays[bestMatch.index].url == _current.mediaUrl) return false;
+
+    await _switchTo(best, auto: true);
+    return true;
+  }
+
   Future<void> _switchSource({bool auto = false}) async {
     if (_switching || _items.isEmpty) return;
-    final others = _apiSources
+    // 候选先全量筛出来,按健康度排好序再截 maxSwitchSources 个 ——
+    // 不排序直接 take 的话,排在配置前面的死源会把名额全吃掉。
+    final idx = <String, int>{
+      for (var i = 0; i < _apiSources.length; i++) _apiSources[i].id: i,
+    };
+    double rateOf(Source s) {
+      final h = _health[s.id];
+      return h == null ? 0.5 : h.okRate; // 没数据 = 未知,排在好坏之间
+    }
+
+    final pool = _apiSources
         .where((s) =>
             s.id != _current.sourceId &&
             (!auto || !_autoTriedSources.contains(s.id)))
-        .take(Aggregator.maxSwitchSources)
-        .toList();
+        .toList()
+      ..sort((a, b) {
+        final c = rateOf(b).compareTo(rateOf(a)); // 成功率降序
+        if (c != 0) return c;
+        final ma = _health[a.id]?.avgMs ?? 1 << 30;
+        final mb = _health[b.id]?.avgMs ?? 1 << 30;
+        final c2 = ma.compareTo(mb); // 平手比平均延迟
+        if (c2 != 0) return c2;
+        return (idx[a.id] ?? 0).compareTo((idx[b.id] ?? 0)); // 再平手保持配置顺序
+      });
+    final others = pool.take(Aggregator.maxSwitchSources).toList();
     if (others.isEmpty) {
       if (!auto) _showFlash('没有其他源');
       return;

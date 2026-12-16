@@ -55,6 +55,21 @@ if [[ -f "$MANIFEST" ]]; then
     echo "    + usesCleartextTraffic"
   fi
 
+  # 「首次导入手机视频」(core/local_video_scan.dart):读公共媒体目录的权限。
+  # Android 13+ 走 READ_MEDIA_VIDEO;老系统 READ_EXTERNAL_STORAGE(到 32 为止,
+  # 33+ 系统直接忽略它)。运行时弹窗由 permission_handler 发起。
+  if ! grep -q 'READ_MEDIA_VIDEO' "$MANIFEST"; then
+    sed -i 's|<application|<uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>\n    <application|' "$MANIFEST"
+    echo "    + READ_MEDIA_VIDEO / READ_EXTERNAL_STORAGE 权限"
+  fi
+
+  # Android 10 的 scoped-storage 豁免:不开的话 File API 直读公共目录被拒。
+  # 11+ 的系统忽略此标记、按上面的媒体权限放行,不受影响。
+  if ! grep -q 'requestLegacyExternalStorage' "$MANIFEST"; then
+    sed -i 's|<application|<application android:requestLegacyExternalStorage="true"|' "$MANIFEST"
+    echo "    + requestLegacyExternalStorage"
+  fi
+
   # 桌面上显示的应用名
   sed -i 's|android:label="[^"]*"|android:label="AllVideo"|' "$MANIFEST"
   echo "    * 应用名 -> AllVideo"

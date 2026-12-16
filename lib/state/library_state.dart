@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../core/episode.dart';
@@ -24,6 +26,7 @@ class LibraryState extends ChangeNotifier {
   LibraryFilter _filter = LibraryFilter.all;
   bool _autoplayNext = true;
   int _resumeThresholdSec = 20;
+  bool _autoScanFolders = true;
 
   bool get loading => _loading;
   List<Source> get sources => _sources;
@@ -35,6 +38,7 @@ class LibraryState extends ChangeNotifier {
   LibraryFilter get filter => _filter;
   bool get autoplayNext => _autoplayNext;
   int get resumeThresholdSec => _resumeThresholdSec;
+  bool get autoScanFolders => _autoScanFolders;
 
   List<MediaItem> get items => _items;
 
@@ -72,6 +76,17 @@ class LibraryState extends ChangeNotifier {
       final bv = b.lastPlayedAt ?? b.addedAt;
       return bv.compareTo(av);
     });
+    // 「最近」视图(无搜索词)按剧名键去重:换源/换线路留下的旧条目
+    // 不去掉的话,同一部剧会把整个列表霸满。搜索时不去重 ——
+    // 搜集数时看到每一条更符合预期。
+    if (_filter == LibraryFilter.history && q.isEmpty) {
+      final seen = <String>{};
+      final deduped = <MediaItem>[];
+      for (final e in list) {
+        if (seen.add(normalizeSeriesKey(e.title))) deduped.add(e);
+      }
+      return deduped;
+    }
     return list;
   }
 
@@ -100,13 +115,20 @@ class LibraryState extends ChangeNotifier {
     return out;
   }
 
-  /// 「继续观看」横滑用的数据。只留没看完、且真的看了一会儿的。
+  /// 「继续观看」横滑用的数据。只留没看完、且真的看了一会儿的;
+  /// 同一部剧换源/换线路后会留下多条条目(进度虽已迁到新条目,旧的还在),
+  /// 按剧名键去重:一部剧只占一格,取最近播的那条。
   List<MediaItem> get continueWatching {
     final list = _items
         .where((e) => e.hasProgress && !e.isFinished && e.progressMs > 30000)
         .toList()
       ..sort((a, b) => (b.lastPlayedAt ?? 0).compareTo(a.lastPlayedAt ?? 0));
-    return list.length > 12 ? list.sublist(0, 12) : list;
+    final seen = <String>{};
+    final out = <MediaItem>[];
+    for (final e in list) {
+      if (seen.add(normalizeSeriesKey(e.title))) out.add(e);
+    }
+    return out.length > 12 ? out.sublist(0, 12) : out;
   }
 
   /// 按分组聚合，用于「全部」页的分组标题展示。
@@ -128,13 +150,42 @@ class LibraryState extends ChangeNotifier {
       repository.sources(),
       repository.getBool('autoplay_next', fallback: true),
       repository.getSetting('resume_threshold'),
+      repository.getBool('auto_scan_folders', fallback: true),
     ]);
     _items = results[0] as List<MediaItem>;
     _sources = results[1] as List<Source>;
     _autoplayNext = results[2] as bool;
     _resumeThresholdSec = int.tryParse(results[3] as String? ?? '') ?? 20;
+    _autoScanFolders = results[4] as bool;
     _loading = false;
     notifyListeners();
+
+    // 「本地视频默认导入」:启动加载完成后自动重扫绑定的文件夹源。
+    // 放在首屏渲染之后跑,不挡 UI;importFolder 幂等,已有条目的
+    // 进度/收藏原样保留,只把新出现的文件补进来。
+    if (_autoScanFolders && _sources.any((s) => s.kind == SourceKind.folder)) {
+      unawaited(rescanFolderSources());
+    }
+  }
+
+  /// 逐个重扫「本地文件夹」源并合并新文件。单个文件夹读不了
+  /// (拔了 SD 卡 / 权限被收)只跳过它,不影响其它文件夹。
+  Future<void> rescanFolderSources() async {
+    final folders = _sources.where((s) => s.kind == SourceKind.folder).toList();
+    for (final s in folders) {
+      try {
+        await repository.refreshSource(s);
+      } catch (_) {
+        // refreshSource 内部已把错误降级成 ImportOutcome;这里是双保险
+      }
+    }
+    await Future.wait([reloadItems(), reloadSources()]);
+  }
+
+  Future<void> setAutoScanFolders(bool v) async {
+    _autoScanFolders = v;
+    notifyListeners();
+    await repository.setBool('auto_scan_folders', v);
   }
 
   /// 只刷新条目，不动源列表 —— 存进度后调用，比全量 load 轻。
@@ -245,6 +296,21 @@ class LibraryState extends ChangeNotifier {
     }
     await reloadSources();
     return sites.length;
+  }
+
+  /// 全量备份恢复(backup.dart v2):源按原始 id 插回(条目的挂靠
+  /// 才对得上),返回 老id->现id 的映射给条目恢复用。
+  Future<Map<String, String>> restoreSources(List<Source> sources) async {
+    final remap = await repository.restoreSources(sources);
+    await reloadSources();
+    return remap;
+  }
+
+  /// 全量备份恢复的条目半场:收藏/进度合并回库(见 repository.restoreItems)。
+  Future<int> restoreBackupItems(List<MediaItem> items, Map<String, String> remap) async {
+    final n = await repository.restoreItems(items, remap);
+    await reloadItems();
+    return n;
   }
 
   Future<void> setAutoplayNext(bool v) async {    _autoplayNext = v;

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../core/nav.dart' show pickAndAddLocalVideos;
 import '../core/theme.dart';
+import '../data/update_check.dart';
 import '../screens/api_log_screen.dart';
 import '../screens/sources_screen.dart';
 import '../state/library_state.dart';
@@ -70,6 +72,15 @@ class _SettingsBody extends StatelessWidget {
               title: const Text('添加本地视频', style: _titleStyle),
               subtitle: const Text('选手机里的视频文件直接加进片库播放', style: _subtitleStyle),
               onTap: () => pickAndAddLocalVideos(context),
+            ),
+            const Divider(height: 1, color: Colors.white10),
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              value: state.autoScanFolders,
+              onChanged: state.setAutoScanFolders,
+              title: const Text('自动同步本地文件夹', style: _titleStyle),
+              subtitle: const Text('每次启动重扫绑定的文件夹源,新放进去的视频自动出现',
+                  style: _subtitleStyle),
             ),
             const Divider(height: 1, color: Colors.white10),
             // 6 tab 改版后「源」不再是底栏一级 tab,管理入口收进「我的」;
@@ -144,7 +155,16 @@ class _SettingsBody extends StatelessWidget {
         const SizedBox(height: 20),
         _SectionLabel('关于'),
         _Card(
-          children: const [
+          children: [
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              leading: const Icon(Icons.system_update_outlined, color: Colors.white54),
+              title: const Text('检查更新', style: _titleStyle),
+              subtitle: const Text('查云端最新构建,复制下载链接用浏览器下载;覆盖安装保留数据',
+                  style: _subtitleStyle),
+              onTap: () => _checkUpdate(context),
+            ),
+            const Divider(height: 1, color: Colors.white10),
             ListTile(
               contentPadding: EdgeInsets.symmetric(horizontal: 16),
               title: Text('AllVideo', style: _titleStyle),
@@ -161,6 +181,77 @@ class _SettingsBody extends StatelessWidget {
           ],
         ),
       ],
+    );
+  }
+
+  /// 检查更新:读 latest Release(update_check.dart),和打进包里的
+  /// BUILD_SHA 比对。给「复制下载链接」而不是自动下载 —— 交给手机
+  /// 浏览器下,App 保持零后台行为。
+  Future<void> _checkUpdate(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(const SnackBar(
+      content: Text('正在检查更新…'),
+      duration: Duration(seconds: 15),
+    ));
+    final r = await AppUpdate.fetchLatest();
+    messenger.hideCurrentSnackBar();
+    if (!context.mounted) return;
+    if (r == null) {
+      messenger.showSnackBar(const SnackBar(
+        content: Text('检查失败:网络不通,或云端还没有出过包'),
+        duration: Duration(seconds: 5),
+      ));
+      return;
+    }
+
+    // 优先推 arm64 包(绝大多数手机),没有就通用包,再没有随便一个
+    ReleaseAsset? asset;
+    for (final a in r.assets) {
+      if (a.name.contains('arm64-v8a')) {
+        asset = a;
+        break;
+      }
+    }
+    asset ??= r.assets.isEmpty ? null : r.assets.first;
+
+    final same = r.sameAsBuild;
+    final local = AppUpdate.buildSha.isEmpty;
+    final sha = r.sha.length >= 7 ? r.sha.substring(0, 7) : r.sha;
+    final message = same
+        ? '已是最新构建($sha)。'
+        : local
+            ? '本地构建无法自动比对。云端构建:$sha,'
+              '${asset == null ? '但没有可下载的 APK' : '可下载后覆盖安装'}。'
+            : '有新构建($sha)。下载后覆盖安装,源/收藏/进度全保留。';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: const Text('检查更新'),
+        content: Text(
+          '$message\n\n'
+          '${asset == null ? '' : '包:${asset.name}(${(asset.size / 1048576).toStringAsFixed(1)} MB)\n链接已复制即可粘贴到浏览器。'}',
+          style: const TextStyle(color: Colors.white54, height: 1.6, fontSize: 13),
+        ),
+        actions: [
+          if (asset != null && !same)
+            TextButton(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: asset!.url));
+                Navigator.of(ctx).pop();
+                messenger.showSnackBar(
+                    const SnackBar(content: Text('下载链接已复制,浏览器粘贴打开')));
+              },
+              child: const Text('复制下载链接'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
     );
   }
 

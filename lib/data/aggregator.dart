@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import '../core/episode.dart';
 import '../models/api_source.dart';
 import '../models/models.dart';
 import 'api_client.dart';
+import 'source_health.dart';
 
 /// 多源聚合层：并行搜索 + 按剧分组 + 跨源同集匹配。
 ///
@@ -136,7 +139,17 @@ class Aggregator {
       r = ApiResult(const [], error: '$e');
     }
     sw.stop();
+    // 健康度顺手记一笔(fire-and-forget):换源排序和源管理展示用它
+    unawaited(_health(s.id, r.ok, sw.elapsed.inMilliseconds));
     return SourceOutcome(source: s, result: r, elapsed: sw.elapsed);
+  }
+
+  static Future<void> _health(String id, bool ok, int ms) async {
+    try {
+      await SourceHealthStore.instance.record(id, ok: ok, elapsedMs: ms);
+    } catch (_) {
+      // 统计绝不能反过来把搜索拖死
+    }
   }
 
   /// 按 [normalizeSeriesKey] 分组。同 (source.id, media.id) 去重；
