@@ -78,7 +78,7 @@ class _LocalScreenState extends State<LocalScreen> {
       messenger.showSnackBar(const SnackBar(
         content: Text('没拿到视频读取权限:点右下角「本地视频」手动选,'
             '或点下方「绑定视频文件夹」再试一次'),
-        duration: const Duration(seconds: 6),
+        duration: Duration(seconds: 6),
       ));
     }
   }

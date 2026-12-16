@@ -8,7 +8,7 @@ import 'package:allvideo/models/models.dart';
 /// 纯字符串层面,不碰数据库/文件选择器。
 void main() {
   test('回环:源(含原始 id/config)+ 条目 + kv 全部还原', () {
-    final sources = [
+    const sources = [
       Source(
         id: 'src1',
         name: '测试源',
@@ -25,7 +25,7 @@ void main() {
         addedAt: 1700000000001,
       ),
     ];
-    final items = [
+    const items = [
       MediaItem(
         id: 'src1-abc',
         title: '庆余年 · 第3集',
@@ -36,7 +36,7 @@ void main() {
         durationMs: 2700000,
         lastPlayedAt: 1700000000002,
         playCount: 3,
-        httpHeaders: const {'User-Agent': 'test'},
+        httpHeaders: {'User-Agent': 'test'},
       ),
       // 没收藏没进度没播过:不该进备份(可再生)
       MediaItem(id: 'src1-xyz', title: '冷条目', mediaUrl: 'https://x/1.mp4'),

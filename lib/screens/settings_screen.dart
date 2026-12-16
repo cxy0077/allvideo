@@ -370,8 +370,8 @@ class _StorageRowState extends State<_StorageRow> {
     ]);
     if (!mounted) return;
     setState(() {
-      _cacheBytes = results[0] as int;
-      _posterBytes = results[1] as int;
+      _cacheBytes = results[0];
+      _posterBytes = results[1];
     });
   }
 
@@ -458,19 +458,16 @@ class _StorageRowState extends State<_StorageRow> {
 
 /// 设置页弹层菜单的一行(图标 + 文字)。
 class _MenuRow extends StatelessWidget {
-  const _MenuRow(this.icon, this.text, {this.danger = false});
+  const _MenuRow(this.icon, this.text);
   final IconData icon;
   final String text;
-  final bool danger;
 
   @override
   Widget build(BuildContext context) => Row(
         children: [
-          Icon(icon, size: 18, color: danger ? const Color(0xFFFF6B6B) : Colors.white70),
+          Icon(icon, size: 18, color: Colors.white70),
           const SizedBox(width: 10),
-          Text(text,
-              style: TextStyle(
-                  fontSize: 13.5, color: danger ? const Color(0xFFFF6B6B) : Colors.white)),
+          Text(text, style: const TextStyle(fontSize: 13.5, color: Colors.white)),
         ],
       );
 }

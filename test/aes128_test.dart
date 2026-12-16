@@ -8,8 +8,8 @@ import 'package:allvideo/core/aes128.dart';
 /// CBC 的正确性用「IV=0 时第一块等于 ECB 解密」这个性质连带覆盖。
 void main() {
   final key = List<int>.generate(16, (i) => i);
-  final cipherHex = '69c4e0d86a7b0430d8cdb78070b4c55a';
-  final plainHex = '00112233445566778899aabbccddeeff';
+  const cipherHex = '69c4e0d86a7b0430d8cdb78070b4c55a';
+  const plainHex = '00112233445566778899aabbccddeeff';
 
   test('FIPS-197 单块解密 KAT(IV=0 时 CBC 第一块 = ECB 解密)', () {
     final aes = Aes128(key);
