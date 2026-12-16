@@ -98,18 +98,23 @@ class SourceBackup {
     }
   }
 
-  /// 试着落盘:桌面端是原生保存对话框;Android 是 SAF 创建文档。
-  /// 返回写入成功的路径;用户取消或平台不支持(写不了 SAF 路径)返回 null,
-  /// 调用方回落到剪贴板。
+  /// 试着落盘:桌面端是原生保存对话框,返回路径后自己写文件;
+  /// Android 是 SAF「创建文档」—— file_picker 的 saveFile 在移动端
+  /// 【必须传 bytes】(否则直接抛 ArgumentError),内容由插件经
+  /// contentResolver 写进用户选的位置,返回值只是展示用的伪路径
+  /// (Downloads/<名字>,拿 File 写会失败,千万别当真)。
+  /// iOS 的原生侧没实现 save → 异常 → 返回 null 回落剪贴板。
+  /// 返回:Android=展示用路径,桌面=真实路径;用户取消/不支持返回 null。
   static Future<String?> saveToDisk(String json) async {
     try {
       final path = await FilePicker.platform.saveFile(
-        dialogOptions: const SaveDialogOptions(
-          fileName: 'allvideo-sources-backup.json',
-          allowedExtensions: ['json'],
-        ),
+        fileName: 'allvideo-sources-backup.json',
+        type: FileType.custom,
+        allowedExtensions: const ['json'],
+        bytes: utf8.encode(json),
       );
       if (path == null) return null;
+      if (Platform.isAndroid) return path; // SAF 已写入,伪路径不可再写
       final out = path.toLowerCase().endsWith('.json') ? path : '$path.json';
       await File(out).writeAsString(json);
       return out;
