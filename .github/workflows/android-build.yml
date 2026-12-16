@@ -53,6 +53,26 @@ jobs:
       - name: flutter doctor
         run: flutter doctor -v
 
+      # 固定 APK 签名：把仓库 secret 里的 keystore 放到 ~/.android/debug.keystore。
+      # 模板 build.gradle 的 release 段用的是 debug 签名配置，AGP 会直接拿这个文件
+      # 签名 —— 每次 CI 签名一致，手机上覆盖安装即可保数据（私有 SQLite 里的源/
+      # 收藏/进度），不再被 Android 强制先卸载。
+      # secret 里放的是 base64 过的 JKS（alias=androiddebugkey，口令=android，
+      # 标准 debug 格式，见 d:/workSpace/allvideo-signing/ 本机目录）。
+      # 没配 secret（fork PR / 手动跑未配置）就跳过，退回旧行为：runner 现场
+      # 随机生成 debug 签名 → 覆盖装不了、必卸载。
+      - name: 固定 APK 签名（有 KEYSTORE_BASE64 secret 时）
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::未配置 KEYSTORE_BASE64 secret，本次用随机 debug 签名（覆盖安装会要求卸载）"
+            exit 0
+          fi
+          mkdir -p ~/.android
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
+          ls -l ~/.android/debug.keystore
+
       # 生成 android/ 平台工程、补权限、改 minSdk/compileSdk、拉依赖
       - name: 初始化工程
         run: bash tool/setup.sh
