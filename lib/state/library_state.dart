@@ -39,6 +39,12 @@ class LibraryState extends ChangeNotifier {
   /// 后台顺手把整集提前拉完)。
   bool _prefetchEnabled = true;
 
+  /// 边看边缓存的体积上限(MB,0=不限)。只约束后台预取,播放不受影响。
+  int _prefetchCapMb = 2048;
+
+  /// AMOLED 纯黑背景(更省电的近黑色表面)。
+  bool _amoledTheme = false;
+
   bool get loading => _loading;
   List<Source> get sources => _sources;
 
@@ -53,6 +59,11 @@ class LibraryState extends ChangeNotifier {
   int get introSkipSec => _introSkipSec;
   int get outroSkipSec => _outroSkipSec;
   bool get prefetchEnabled => _prefetchEnabled;
+  int get prefetchCapMb => _prefetchCapMb;
+  bool get amoledTheme => _amoledTheme;
+
+  /// 给代理用的字节口径;0 = 不限。
+  int? get prefetchCapBytes => _prefetchCapMb <= 0 ? null : _prefetchCapMb * 1048576;
 
   List<MediaItem> get items => _items;
 
@@ -169,6 +180,8 @@ class LibraryState extends ChangeNotifier {
       repository.getSetting('intro_skip_sec'),
       repository.getSetting('outro_skip_sec'),
       repository.getBool('prefetch_enabled', fallback: true),
+      repository.getSetting('prefetch_cap_mb'),
+      repository.getBool('amoled_theme', fallback: false),
     ]);
     _items = results[0] as List<MediaItem>;
     _sources = results[1] as List<Source>;
@@ -179,6 +192,8 @@ class LibraryState extends ChangeNotifier {
     _introSkipSec = int.tryParse(results[6] as String? ?? '') ?? 0;
     _outroSkipSec = int.tryParse(results[7] as String? ?? '') ?? 0;
     _prefetchEnabled = results[8] as bool;
+    _prefetchCapMb = int.tryParse(results[9] as String? ?? '') ?? 2048;
+    _amoledTheme = results[10] as bool;
     _loading = false;
     notifyListeners();
 
@@ -420,6 +435,18 @@ class LibraryState extends ChangeNotifier {
     _prefetchEnabled = v;
     notifyListeners();
     await repository.setBool('prefetch_enabled', v);
+  }
+
+  Future<void> setPrefetchCapMb(int v) async {
+    _prefetchCapMb = v;
+    notifyListeners();
+    await repository.setSetting('prefetch_cap_mb', v.toString());
+  }
+
+  Future<void> setAmoledTheme(bool v) async {
+    _amoledTheme = v;
+    notifyListeners();
+    await repository.setBool('amoled_theme', v);
   }
 
   /// 清空媒体库但【保留源】—— 用户改的口径:重新配一套源麻烦,

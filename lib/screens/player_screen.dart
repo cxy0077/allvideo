@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -60,6 +61,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 切档重建(请求头档位可能变了),磁盘缓存跨会话复用。
   PlayCacheProxy? _proxy;
   late bool _prefetchEnabled;
+
+  /// 「下一集预热」用的独立代理:本集尾声启动,把下一集分片先拉进
+  /// 缓存;切到下一集时正常播放代理直接命中,起播和断网衔接都顺。
+  PlayCacheProxy? _warmProxy;
+  bool _warmedNext = false;
 
   /// widget.items 的 State 内可变副本。换源会整体替换这份列表 ——
   /// 选集墙 / 上下一集 / 自动连播读的都是它，替换后自动落到新源上。
@@ -167,6 +173,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 快照不带历史进度,不回填的话看过的集从头播)。必须赶在第一次
       // _open 之前 —— 续播判断读的就是这份快照。
       await _hydrateProgressFromDb();
+      // 倍速记忆:上次选过的倍速直接生效(不用每次再点)
+      final savedRate = double.tryParse(await _repo.getSetting('play_rate') ?? '');
+      if (savedRate != null && savedRate > 0 && savedRate != 1.0) {
+        _rate = savedRate;
+      }
       if (!mounted) return;
       // mpv 属性必须赶在第一次 open 之前设好 —— load-unsafe-playlist 在
       // loadfile 展开播放列表那一刻就会被检查，晚一步照样报 unsafe。
@@ -271,10 +282,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (!url.startsWith('http://') && !url.startsWith('https://')) return url;
     final plain = url.toLowerCase().split('?').first;
     if (!plain.endsWith('.m3u8') && !plain.endsWith('.m3u')) return url;
-    final proxy = await PlayCacheProxy.start(url, headers);
+    final proxy =
+        await PlayCacheProxy.start(url, headers, capBytes: _state.prefetchCapBytes);
     if (proxy == null) return url;
     _proxy = proxy;
     return proxy.localUrl;
+  }
+
+  /// 本集尾声(最后 3 分钟)把下一集的分片提前拉进缓存。
+  /// 用独立的「预热代理」:不干扰正在播的流,切到下一集时
+  /// 正常播放代理直接命中盘上文件,起播/断网衔接都顺。
+  Future<void> _warmNextEpisode() async {
+    if (!_prefetchEnabled || _index + 1 >= _items.length) return;
+    final next = _items[_index + 1];
+    final url = next.mediaUrl;
+    if (!url.startsWith('http://') && !url.startsWith('https://')) return;
+    final plain = url.toLowerCase().split('?').first;
+    if (!plain.endsWith('.m3u8') && !plain.endsWith('.m3u')) return;
+    final old = _warmProxy;
+    _warmProxy = null;
+    if (old != null) unawaited(old.stop());
+    final proxy = await PlayCacheProxy.start(url, _playHeaders ?? next.httpHeaders,
+        capBytes: _state.prefetchCapBytes);
+    if (proxy == null) return;
+    _warmProxy = proxy;
+    await proxy.warmUp();
   }
 
   void _bind() {
@@ -300,6 +332,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _outroFiredFor = _current.id;
         unawaited(_onCompleted());
         return;
+      }
+      // 下一集预热:本集只剩最后 3 分钟时,把下一集分片提前拉进缓存
+      if (!_warmedNext &&
+          _items.length > 1 &&
+          _index + 1 < _items.length &&
+          _duration > Duration.zero &&
+          _duration - p <= const Duration(minutes: 3)) {
+        _warmedNext = true;
+        unawaited(_warmNextEpisode());
       }
       // 控制条隐藏时跳过重绘:位置流每秒触发几十次,每次 setState 都
       // 重建整个覆盖层(顶栏/底栏/进度条),和视频渲染抢 UI 线程 ——
@@ -357,8 +398,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 请求头档位：正常路径每次起播都从 0 档重来；
       // 只有「换头重试」(_handlePlayError) 传 resetProfile:false 保留已升档的值。
       if (resetProfile) _headerProfile = 0;
-      // 新的一集:片尾自动跳的守卫撤掉
+      // 新的一集:片尾自动跳的守卫撤掉、下一集预热位撤掉
       _outroFiredFor = null;
+      _warmedNext = false;
+      _warmProxy?.stop();
+      _warmProxy = null;
     });
 
     Duration? start = forceStart;
@@ -408,6 +452,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     // 重开流后 mpv 会把 sub-delay 重置,按记住的值重放
     if (_subDelayMs != 0) unawaited(_applySubDelay());
+    // speed 同理是逐文件属性:换集后重放记住的倍速
+    if (_rate != 1.0) unawaited(_player.setRate(_rate));
 
     await _repo.markPlaying(item.id);
     // 记住「这部剧最近用的源」:选集并集的默认线路 / 换源候选排序都认它
@@ -651,6 +697,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _flashTimer?.cancel();
     _stallTimer?.cancel();
     _proxy?.stop();
+    _warmProxy?.stop();
     for (final s in _subs) {
       s.cancel();
     }
@@ -831,6 +878,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _setVolume(double v) {
     setState(() => _volume = v);
     _player.setVolume(v);
+    // 拖动时持续刷新音量值,松手 0.7 秒后消失 —— 沉浸模式下
+    // 右半屏调音量也得看得见调到了哪
+    _showFlash('音量 ${v.round()}');
   }
 
   /// 卡顿看门狗:播到一半开始转圈超过 12 秒且位置纹丝不动 → 弹一条
@@ -858,6 +908,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _showStallHint() {
+    // 播放走本地代理且上游正在失败 = 大概率「缓存播到头了」:
+    // 断网时换源也没用,给对的提示而不是误导性的「换源」按钮
+    final proxy = _proxy;
+    if (proxy != null && proxy.upstreamFailing) {
+      _showFlash('已播到缓存尽头,等网络恢复会自动续播');
+      return;
+    }
     if (!_canSwitch) {
       _showFlash('画面卡住了:等网络恢复,或退出重进这一集');
       return;
@@ -893,6 +950,30 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  /// 字幕编码探测:严格 UTF-8 解不出来的(assrt 的 GBK 老文件是重灾区)
+  /// 喂给 mpv 的 sub-codepage=gbk(mpv 自带转换);正常的恢复 auto。
+  /// 每次挂字幕前都设,互不串扰。
+  Future<void> _applySubtitleCodepage(String path) async {
+    var gbk = false;
+    try {
+      final bytes = await File(path).readAsBytes();
+      try {
+        utf8.decode(bytes); // 严格模式:非法 UTF-8 序列会抛
+      } on FormatException {
+        gbk = true;
+      }
+    } catch (_) {
+      return; // 读不了文件就算了,mpv 自己按 auto 探测
+    }
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+    try {
+      await platform.setProperty('sub-codepage', gbk ? 'gbk' : 'auto');
+    } catch (_) {
+      // 该 mpv 构建没有此属性:维持默认自动探测
+    }
+  }
+
   /// 从本地文件挂字幕(.srt/.ass/.ssa):和在线字幕同一条
   /// setSubtitleTrack(uri) 路径,挂上后仍可用「字幕轨」菜单切回内嵌轨。
   Future<void> _pickSubtitleFile() async {
@@ -902,6 +983,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
     final p = r?.files.single.path;
     if (p == null || !mounted) return;
+    await _applySubtitleCodepage(p);
     try {
       await _player.setSubtitleTrack(SubtitleTrack.uri(p));
     } catch (_) {
@@ -955,6 +1037,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _showFlash('字幕下载失败');
       return;
     }
+
+    // assrt 下来的老文件常是 GBK:先按内容设好 mpv 的 sub-codepage 再挂
+    await _applySubtitleCodepage(path);
 
     try {
       // setSubtitleTrack(uri) 会把本地文件挂成「当前字幕轨」，与既有字幕轨
@@ -1414,6 +1499,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _player.setRate(v);
     if (!mounted) return;
     setState(() => _rate = v);
+    // 倍速记忆:存 kv,下次进播放页直接生效
+    unawaited(_repo.setSetting('play_rate', v.toString()));
   }
 
   Future<void> _pickTrack({required bool isSubtitle}) async {
@@ -1537,6 +1624,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
               const Padding(
                 padding: EdgeInsets.all(14),
                 child: Text('选集', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+              ),
+              // 跳集输入:上百集的剧滚半天太累,输入集数回车直达
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        style: const TextStyle(color: Colors.white, fontSize: 13),
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          hintText: '跳到第几集,输数字后按回车',
+                          hintStyle: TextStyle(color: Colors.white24, fontSize: 12.5),
+                        ),
+                        keyboardType: TextInputType.number,
+                        onSubmitted: (v) {
+                          final n = int.tryParse(v.trim());
+                          if (n == null) return;
+                          Navigator.of(ctx).pop();
+                          _jumpTo((n - 1).clamp(0, _items.length - 1));
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    const Icon(Icons.format_list_numbered, size: 18, color: Colors.white24),
+                  ],
+                ),
               ),
               Expanded(
                 // 爱奇艺式选集：chip 墙而不是长列表，一屏能扫到十几集。

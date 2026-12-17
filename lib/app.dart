@@ -14,10 +14,12 @@ class AllVideoApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // listen:AMOLED 开关切换时整树重主题(getter 表面色跟着换)
+    final amoled = LibraryState.of(context).amoledTheme;
     return MaterialApp(
       title: 'AllVideo',
       debugShowCheckedModeBanner: false,
-      theme: buildTheme(),
+      theme: buildTheme(amoled: amoled),
       // 每周验证码门锁:未验证先看 _GateScreen,通过后才进主界面。
       home: const _GateRoot(child: ShellScreen()),
     );

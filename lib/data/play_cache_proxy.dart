@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/aes128.dart';
+import '../core/hls.dart' show HlsPlaylist, parseHlsPlaylist;
 import '../models/models.dart' show fnv1a;
 
 /// 边看边缓存的本地代理(「网络时好时坏」的解法)。
@@ -36,13 +37,23 @@ import '../models/models.dart' show fnv1a;
 /// - 缓存落 `<support>/downloads/prefetch/`,「存储占用/清离线缓存」
 ///   一起管;文件名 = 上游分片 URL 哈希,重看同一集零重复下载。
 class PlayCacheProxy {
-  PlayCacheProxy._(this._server, this._upstreamHeaders, this.entryUpstream);
+  PlayCacheProxy._(this._server, this._upstreamHeaders, this.entryUpstream,
+      this.capBytes);
 
   final HttpServer _server;
   final Map<String, String> _upstreamHeaders;
 
   /// 入口上游播放列表地址(构造 localUrl 用)。
   final String entryUpstream;
+
+  /// 预缓存体积上限(字节,null=不限)。只约束后台预取 —— mpv 播放
+  /// 需要的分片照常拉,超限顶多不提前囤。
+  final int? capBytes;
+
+  /// 上游最近一次分片拉取是否失败(断网/源挂)。播放页看门狗用它
+  /// 区分「缓存播到头了,等网络」和「源挂了,该换源」。
+  bool _upstreamFailing = false;
+  bool get upstreamFailing => _upstreamFailing;
 
   /// 本地分片表:/seg/<id> → 上游信息。id 单调递增、只增不清
   /// (mpv 重拉列表后用新 id,旧 id 成孤儿,无人引用)。
@@ -73,11 +84,13 @@ class PlayCacheProxy {
   /// 连带播不了)。
   static Future<PlayCacheProxy?> start(
     String upstreamUrl,
-    Map<String, String> headers,
-  ) async {
+    Map<String, String> headers, {
+    int? capBytes,
+  }) async {
     try {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      final proxy = PlayCacheProxy._(server, headers, upstreamUrl);
+      final proxy =
+          PlayCacheProxy._(server, headers, upstreamUrl, capBytes);
       unawaited(proxy._serve());
       return proxy;
     } catch (_) {
@@ -151,7 +164,9 @@ class PlayCacheProxy {
       _rewriteMaster(req, upstreamUrl, lines);
       return;
     }
-    _rewriteMedia(req, upstreamUrl, lines);
+    final out = _rewriteMediaLines(upstreamUrl, lines);
+    _text(req, 200, '${out.join('\n')}\n',
+        mime: 'application/vnd.apple.mpegurl');
   }
 
   /// 主列表:把每个档位的地址换成代理地址(相对地址先解析成绝对),
@@ -188,7 +203,10 @@ class PlayCacheProxy {
   ///   KEY 的 URI 改写走代理(带我们的请求头),分片只转发不落盘;
   /// 其余行(EXTINF/ENDLIST/MEDIA-SEQUENCE…)原样保留 —— 直播的
   /// 周期刷新语义不受影响。
-  void _rewriteMedia(HttpRequest req, String baseUrl, List<String> lines) {
+  ///
+  /// 纯注册+改写、返回改写后的行(不碰 HTTP,[warmUp] 也复用);
+  /// 注册完触发「驱逐别的集」+「整集后台预取」。
+  List<String> _rewriteMediaLines(String baseUrl, List<String> lines) {
     final relayOnly = lines.any((l) => l.startsWith('#EXT-X-BYTERANGE'));
     final live = !lines.any((l) => l.trim().startsWith('#EXT-X-ENDLIST'));
     final cacheable = !relayOnly && !live;
@@ -274,8 +292,6 @@ class PlayCacheProxy {
       specs.add(spec);
       out.add('/seg/$id');
     }
-    _text(req, 200, '${out.join('\n')}\n',
-        mime: 'application/vnd.apple.mpegurl');
 
     // 点播:第一次见到这份媒体列表 → ① 驱逐别的集的旧缓存
     // (用户口径:只缓存正在播的这一集),② 启动整集后台预取
@@ -287,6 +303,30 @@ class PlayCacheProxy {
         if (firstPlaylist) unawaited(_evictOthers(specs));
         unawaited(_prefetch(specs));
       }
+    }
+    return out;
+  }
+
+  /// 预热(不播放):拉入口列表(主列表选最高档,和 mpv 默认一致),
+  /// 把媒体列表的分片注册进本代理并触发后台预取。给播放页的
+  /// 「下一集预热」用 —— 本集尾声调用,切到下一集时第一批分片
+  /// 已在盘上,起播和断网衔接都顺。失败静默:预热是锦上添花。
+  Future<void> warmUp() async {
+    try {
+      var text = await _fetchText(entryUpstream);
+      if (!text.startsWith('#EXTM3U')) return;
+      var lines = text.split(RegExp(r'\r?\n'));
+      if (lines.any((l) => l.startsWith('#EXT-X-STREAM-INF'))) {
+        final pl = parseHlsPlaylist(text, baseUrl: entryUpstream);
+        final best = pl?.best;
+        if (best == null) return;
+        text = await _fetchText(best.url);
+        if (!text.startsWith('#EXTM3U')) return;
+        lines = text.split(RegExp(r'\r?\n'));
+      }
+      _rewriteMediaLines(entryUpstream, lines);
+    } catch (_) {
+      // 预热失败不影响任何主流程
     }
   }
 
@@ -339,7 +379,14 @@ class PlayCacheProxy {
   }
 
   Future<Uint8List> _downloadSegment(_SegSpec spec) async {
-    final raw = await _fetchBytes(spec.upstreamUrl); // 失败向上抛 → 503
+    Uint8List raw;
+    try {
+      raw = await _fetchBytes(spec.upstreamUrl); // 失败向上抛 → 503
+      _upstreamFailing = false;
+    } catch (e) {
+      _upstreamFailing = true;
+      rethrow;
+    }
     var out = raw;
     if (spec.keyMethod == 'AES-128') {
       final keyUrl = spec.keyUrl;
@@ -411,7 +458,9 @@ class PlayCacheProxy {
   /// 后台把整集分片顺序拉完(跳过已在盘上的)。和 mpv 的即时请求走
   /// 同一个单飞,不会双下载;单分片失败间隔 5 秒重试 3 次,还失败
   /// 就收队(网络恢复后,下次进播放页会自动续 —— 已缓存的都在盘上)。
+  /// [capBytes] 体积上限只管这里:超了就停止提前囤,播放不受影响。
   Future<void> _prefetch(List<_SegSpec> specs) async {
+    var processed = 0;
     for (final spec in specs) {
       if (_stopped) return;
       if (!spec.cache) continue;
@@ -430,7 +479,24 @@ class PlayCacheProxy {
         }
         if (!ok) return;
       }
+      processed++;
+      // 每 10 片查一次体积:超限收队(每片都查太浪费)
+      if (capBytes != null && processed % 10 == 0) {
+        try {
+          if (await _dirSize() >= capBytes!) return;
+        } catch (_) {}
+      }
     }
+  }
+
+  Future<int> _dirSize() async {
+    var n = 0;
+    final dir = await _prefetchDir();
+    if (!await dir.exists()) return 0;
+    await for (final e in dir.list()) {
+      if (e is File) n += await e.length();
+    }
+    return n;
   }
 
   // -------------------------------------------------------------- 上游拉取

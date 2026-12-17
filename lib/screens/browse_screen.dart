@@ -1348,7 +1348,8 @@ class _BrowseScreenState extends State<BrowseScreen> {
     if (!mounted) return;
     if (path != null) {
       messenger.showSnackBar(SnackBar(
-        content: Text('已备份 ${sources.length} 个源到:\n$path'),
+        content: Text('已备份 ${sources.length} 个源到:\n$path\n'
+            '(备份含接口密钥,自己保管,别随手转发)'),
         duration: const Duration(seconds: 8),
       ));
       return;

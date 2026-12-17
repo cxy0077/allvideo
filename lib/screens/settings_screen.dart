@@ -113,6 +113,32 @@ class _SettingsBody extends StatelessWidget {
                   '后台顺手把整集提前拉完;重看不耗流量',
                   style: _subtitleStyle),
             ),
+            if (state.prefetchEnabled) ...[
+              const Divider(height: 1, color: Colors.white10),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                title: const Text('缓存上限', style: _titleStyle),
+                subtitle: Text(
+                    state.prefetchCapMb == 0
+                        ? '不限(小存储手机慎用)'
+                        : '预缓存到 ${_capLabel(state.prefetchCapMb)} 停止提前囤'
+                            '(播放不受影响,只缓存正在播的这一集)',
+                    style: _subtitleStyle),
+                trailing: SizedBox(
+                  width: 140,
+                  child: Slider(
+                    value: state.prefetchCapMb.toDouble().clamp(0, 8192),
+                    min: 0,
+                    max: 8192,
+                    divisions: 16,
+                    label: state.prefetchCapMb == 0
+                        ? '不限'
+                        : _capLabel(state.prefetchCapMb),
+                    onChanged: (v) => state.setPrefetchCapMb(v.round()),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
 
@@ -219,6 +245,15 @@ class _SettingsBody extends StatelessWidget {
         _SectionLabel('关于'),
         _Card(
           children: [
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              value: state.amoledTheme,
+              onChanged: state.setAmoledTheme,
+              title: const Text('纯黑背景 (AMOLED)', style: _titleStyle),
+              subtitle: const Text('OLED 屏更省电;表面用近黑,层次保持可读',
+                  style: _subtitleStyle),
+            ),
+            const Divider(height: 1, color: Colors.white10),
             ListTile(
               contentPadding: const EdgeInsets.symmetric(horizontal: 16),
               leading: const Icon(Icons.system_update_outlined, color: Colors.white54),
@@ -267,15 +302,29 @@ class _SettingsBody extends StatelessWidget {
       return;
     }
 
-    // 优先推 arm64 包(绝大多数手机),没有就通用包,再没有随便一个
-    ReleaseAsset? asset;
-    for (final a in r.assets) {
-      if (a.name.contains('arm64-v8a')) {
-        asset = a;
-        break;
+    // 包选择:默认「上次选过的」(比如一直用通用包 app-release.apk 的人),
+    // 没记过就 arm64(绝大多数手机),再没有取第一个。选了会记住。
+    final apks = [
+      for (final a in r.assets)
+        if (a.name.toLowerCase().endsWith('.apk')) a,
+    ];
+    final remembered =
+        await state.repository.getSetting('update_asset_name');
+    ReleaseAsset? selected;
+    if (remembered != null) {
+      for (final a in apks) {
+        if (a.name == remembered) selected = a;
       }
     }
-    asset ??= r.assets.isEmpty ? null : r.assets.first;
+    if (selected == null) {
+      for (final a in apks) {
+        if (a.name.contains('arm64-v8a')) {
+          selected = a;
+          break;
+        }
+      }
+    }
+    selected ??= apks.isEmpty ? null : apks.first;
 
     final same = r.sameAsBuild;
     final local = AppUpdate.buildSha.isEmpty;
@@ -284,36 +333,86 @@ class _SettingsBody extends StatelessWidget {
         ? '已是最新构建($sha)。'
         : local
             ? '本地构建无法自动比对。云端构建:$sha,'
-              '${asset == null ? '但没有可下载的 APK' : '可下载后覆盖安装'}。'
+              '${selected == null ? '但没有可下载的 APK' : '可下载后覆盖安装'}。'
             : '有新构建($sha)。下载后覆盖安装,源/收藏/进度全保留。';
 
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
-        backgroundColor: kElevatedSurfaceColor,
-        title: const Text('检查更新'),
-        content: Text(
-          '$message\n\n'
-          '${asset == null ? '' : '包:${asset.name}(${(asset.size / 1048576).toStringAsFixed(1)} MB)\n链接已复制即可粘贴到浏览器。'}',
-          style: const TextStyle(color: Colors.white54, height: 1.6, fontSize: 13),
-        ),
-        actions: [
-          if (asset != null && !same)
-            TextButton(
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: asset!.url));
-                Navigator.of(ctx).pop();
-                messenger.showSnackBar(
-                    const SnackBar(content: Text('下载链接已复制,浏览器粘贴打开')));
-              },
-              child: const Text('复制下载链接'),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialog) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+          backgroundColor: kElevatedSurfaceColor,
+          title: const Text('检查更新'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(message,
+                      style: const TextStyle(
+                          color: Colors.white54, height: 1.6, fontSize: 13)),
+                  if (apks.length > 1) ...[
+                    const SizedBox(height: 10),
+                    const Text('下载哪个包(选择会记住):',
+                        style: TextStyle(color: Colors.white38, fontSize: 12)),
+                    for (final a in apks)
+                      RadioListTile<String>(
+                        value: a.name,
+                        groupValue: selected?.name,
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(a.name,
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 12.5)),
+                        subtitle: Text(
+                            '${(a.size / 1048576).toStringAsFixed(1)} MB · '
+                            '${a.name.contains('arm64-v8a') ? '绝大多数手机' : a.name.contains('release') ? '通用包,全架构' : a.name.contains('x86') ? '模拟器' : '老 32 位设备'}',
+                            style: const TextStyle(
+                                color: Colors.white38, fontSize: 11)),
+                        onChanged: (v) {
+                          if (v == null) return;
+                          setDialog(() {
+                            for (final a in apks) {
+                              if (a.name == v) selected = a;
+                            }
+                          });
+                        },
+                      ),
+                  ] else if (selected != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                          '包:${selected!.name}'
+                          '(${(selected.size / 1048576).toStringAsFixed(1)} MB)',
+                          style: const TextStyle(
+                              color: Colors.white38, fontSize: 12)),
+                    ),
+                ],
+              ),
             ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('关闭'),
           ),
-        ],
+          actions: [
+            if (selected != null && !same)
+              TextButton(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: selected!.url));
+                  // 记住这次的包选择,下次默认就是它
+                  unawaited(state.repository
+                      .setSetting('update_asset_name', selected!.name));
+                  Navigator.of(ctx).pop();
+                  messenger.showSnackBar(
+                      const SnackBar(content: Text('下载链接已复制,浏览器粘贴打开')));
+                },
+                child: const Text('复制下载链接'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('关闭'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -346,6 +445,11 @@ class _SettingsBody extends StatelessWidget {
 
 const _titleStyle = TextStyle(color: Colors.white, fontSize: 15);
 const _subtitleStyle = TextStyle(color: Colors.white38, fontSize: 12.5);
+
+/// 缓存上限的人话标签(MB → GB)。
+String _capLabel(int mb) => mb >= 1024
+    ? '${(mb / 1024).toStringAsFixed(mb % 1024 == 0 ? 0 : 1)} GB'
+    : '$mb MB';
 
 class _SectionLabel extends StatelessWidget {
   const _SectionLabel(this.text);
