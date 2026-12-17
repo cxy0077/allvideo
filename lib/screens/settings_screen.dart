@@ -714,6 +714,8 @@ class _CrashRowState extends State<_CrashRow> {
       subtitle: Text(firstLine, maxLines: 1, overflow: TextOverflow.ellipsis,
           style: _subtitleStyle),
       onTap: () async {
+        // messenger 先取好:对话框 await 之后原 context 不保证还有效
+        final messenger = ScaffoldMessenger.of(context);
         await showDialog<void>(
           context: context,
           builder: (ctx) => AlertDialog(
@@ -728,8 +730,8 @@ class _CrashRowState extends State<_CrashRow> {
                 onPressed: () {
                   Clipboard.setData(ClipboardData(text: c));
                   Navigator.of(ctx).pop();
-                  ScaffoldMessenger.of(context)
-                      .showSnackBar(const SnackBar(content: Text('已复制,发给排障的人')));
+                  messenger.showSnackBar(
+                      const SnackBar(content: Text('已复制,发给排障的人')));
                 },
                 child: const Text('复制全文'),
               ),

@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
-import '../core/theme.dart';
 import '../widgets/media_card.dart' show EmptyState;
 
 /// 内嵌网页:地址栏输链接,页面直接在 App 里看 —— 看发布页/找资源/
@@ -90,6 +89,7 @@ class _WebScreenState extends State<WebScreen> {
     final data = await Clipboard.getData('text/plain');
     final t = data?.text?.trim() ?? '';
     if (t.isEmpty) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('剪贴板是空的')));
       return;
@@ -121,7 +121,7 @@ class _WebScreenState extends State<WebScreen> {
                     _web!.goForward();
                   }
                 : null,
-            icon: Icon(Icons.arrow_forward_ios_new,
+            icon: Icon(Icons.arrow_forward_ios,
                 size: 18, color: _canForward ? Colors.white : Colors.white24),
           ),
           IconButton(
