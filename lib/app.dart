@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 
@@ -9,6 +10,7 @@ import 'screens/discovery_home.dart';
 import 'screens/favorites_screen.dart';
 import 'screens/local_screen.dart';
 import 'screens/settings_screen.dart';
+import 'screens/web_screen.dart';
 import 'state/library_state.dart';
 
 class AllVideoApp extends StatelessWidget {
@@ -176,11 +178,12 @@ class _GateScreenState extends State<_GateScreen> {
   }
 }
 
-/// 底部五个 tab 的外壳。用 IndexedStack 保住各页的滚动位置和输入状态。
+/// 底部 tab 的外壳。用 IndexedStack 保住各页的滚动位置和输入状态。
 ///
 /// 顺序与 [LibraryState.requestBrowseSearch]/[LibraryState.kTabLocal] 等
 /// 写死的跳转索引耦合:
-/// 0 首页(发现/热榜) / 1 分类(搜索+CMS分类) / 2 收藏(片库) / 3 本地 / 4 我的。
+/// 0 首页(发现/热榜) / 1 分类(搜索+CMS分类) / 2 收藏(片库) / 3 本地 /
+/// 4 网页(仅移动端,webview 不支持桌面;桌面端此 tab 不出现) / 5 我的。
 /// 改顺序必须同步改 library_state.dart 里的索引。
 class ShellScreen extends StatefulWidget {
   const ShellScreen({super.key});
@@ -248,42 +251,53 @@ class _ShellScreenState extends State<ShellScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 网页 tab 只在移动端挂上(webview_flutter 不支持桌面)。
+    // 注意索引:kTabLocal=3 在两端都成立;「我的」在移动端是 5、桌面是 4,
+    // 没有代码按绝对索引跳「我的」,安全。
+    final mobileWeb = Platform.isAndroid || Platform.isIOS;
     return Scaffold(
       body: IndexedStack(
         index: _tab,
-        children: const [
-          DiscoveryHomeScreen(),
-          BrowseScreen(),
-          FavoritesScreen(),
-          LocalScreen(),
-          SettingsScreen(),
+        children: [
+          const DiscoveryHomeScreen(),
+          const BrowseScreen(),
+          const FavoritesScreen(),
+          const LocalScreen(),
+          if (mobileWeb) const WebScreen(),
+          const SettingsScreen(),
         ],
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
         onDestinationSelected: (i) => setState(() => _tab = i),
-        destinations: const [
-          NavigationDestination(
+        destinations: [
+          const NavigationDestination(
             icon: Icon(Icons.home_outlined),
             selectedIcon: Icon(Icons.home),
             label: '首页',
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.video_library_outlined),
             selectedIcon: Icon(Icons.video_library),
             label: '分类',
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.favorite_border),
             selectedIcon: Icon(Icons.favorite),
             label: '收藏',
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.folder_outlined),
             selectedIcon: Icon(Icons.folder),
             label: '本地',
           ),
-          NavigationDestination(
+          if (mobileWeb)
+            const NavigationDestination(
+              icon: Icon(Icons.language_outlined),
+              selectedIcon: Icon(Icons.language),
+              label: '网页',
+            ),
+          const NavigationDestination(
             icon: Icon(Icons.person_outline),
             selectedIcon: Icon(Icons.person),
             label: '我的',
