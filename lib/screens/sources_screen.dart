@@ -8,7 +8,9 @@ import 'package:flutter/services.dart';
 import '../core/format.dart';
 import '../core/nav.dart';
 import '../core/theme.dart';
+import '../data/api_client.dart';
 import '../data/repository.dart';
+import '../models/api_source.dart';
 import '../data/source_health.dart';
 import '../models/models.dart';
 import '../state/library_state.dart';
@@ -36,7 +38,16 @@ class _SourcesScreenState extends State<SourcesScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('源')),
+      appBar: AppBar(
+        title: const Text('源'),
+        actions: [
+          IconButton(
+            tooltip: '测试所有源并清理死源',
+            onPressed: _probeAll,
+            icon: const Icon(Icons.health_and_safety_outlined, color: Colors.white),
+          ),
+        ],
+      ),
       body: _SourcesBody(
         state: LibraryState.of(context),
         health: _health,
@@ -46,6 +57,102 @@ class _SourcesScreenState extends State<SourcesScreen> {
         onPressed: _showAddSheet,
         icon: const Icon(Icons.add),
         label: const Text('添加源'),
+      ),
+    );
+  }
+
+  /// 源测活:对每个 API 源发一次极小的搜索请求(并发 6,单源 12s 超时),
+  /// 成败写进健康度;测完弹结果,一键删除全部失败源。
+  /// 场景:导入一大份社区订阅后,里面往往大半是死域名 —— 不清掉的话,
+  /// 之后每次搜索都要陪它们等超时。
+  Future<void> _probeAll() async {
+    final state = LibraryState.of(context, listen: false);
+    final sources = state.apiSources;
+    final messenger = ScaffoldMessenger.of(context);
+    if (sources.isEmpty) {
+      messenger.showSnackBar(const SnackBar(content: Text('还没有 API 源,先添加/导入')));
+      return;
+    }
+
+    var done = 0;
+    var alive = 0;
+    final dead = <Source>[];
+    void progress() {
+      messenger.showSnackBar(SnackBar(
+        content: Text('测活中 $done/${sources.length}(存活 $alive)…'),
+        duration: const Duration(days: 1),
+      ));
+    }
+
+    progress();
+    var next = 0;
+    Future<void> worker() async {
+      while (true) {
+        final i = next++;
+        if (i >= sources.length) return;
+        final s = sources[i];
+        final sw = Stopwatch()..start();
+        var ok = false;
+        try {
+          final r = await ApiClient
+              .search(ApiSourceConfig.decode(s.configJson), s.location, '测',
+                  sourceName: s.name)
+              .timeout(const Duration(seconds: 12),
+                  onTimeout: () => const ApiResult([], error: '超时'));
+          ok = r.ok;
+        } catch (_) {
+          ok = false;
+        }
+        sw.stop();
+        await SourceHealthStore.instance
+            .record(s.id, ok: ok, elapsedMs: sw.elapsed.inMilliseconds);
+        if (ok) {
+          alive++;
+        } else {
+          dead.add(s);
+        }
+        done++;
+        if (done % 5 == 0 || done == sources.length) progress();
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < 6; i++) worker()]);
+    messenger.hideCurrentSnackBar();
+    if (!mounted) return;
+
+    // 健康度行跟着测活结果走
+    final h = await SourceHealthStore.instance.loadAll();
+    if (!mounted) return;
+    setState(() => _health = h);
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: const Text('测活完成'),
+        content: Text(
+            '存活 $alive 个,失败 ${dead.length} 个。'
+            '${dead.isEmpty ? '不用清理。' : '失败源已按失败标灰(本次排序垫底);死域名留着只会拖慢每次搜索,建议删除。'}',
+            style: const TextStyle(color: Colors.white54, height: 1.6)),
+        actions: [
+          if (dead.isNotEmpty)
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: const Color(0xFFFF5C5C)),
+              onPressed: () async {
+                Navigator.of(ctx).pop();
+                await state.deleteSources([for (final s in dead) s.id]);
+                if (!mounted) return;
+                messenger.showSnackBar(
+                    SnackBar(content: Text('已删除 ${dead.length} 个失败源')));
+              },
+              child: Text('删除全部失败源(${dead.length})'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('先留着'),
+          ),
+        ],
       ),
     );
   }

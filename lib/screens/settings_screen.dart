@@ -272,7 +272,7 @@ class _SettingsBody extends StatelessWidget {
               contentPadding: EdgeInsets.symmetric(horizontal: 16),
               title: Text('AllVideo', style: _titleStyle),
               subtitle: Text(
-                'v0.1.0\n\n'
+                'v0.1.0 · 构建 ${AppUpdate.buildLabel}\n\n'
                 '本地优先的视频播放器。没有账号体系，没有后端服务器，'
                 '不采集也不上传任何用户数据 —— 库、收藏、观看进度全部只存在这台设备的一个 '
                 'SQLite 文件里，卸载即清空。\n\n'
@@ -332,14 +332,17 @@ class _SettingsBody extends StatelessWidget {
     selected ??= apks.isEmpty ? null : apks.first;
 
     final same = r.sameAsBuild;
-    final local = AppUpdate.buildSha.isEmpty;
-    final sha = r.sha.length >= 7 ? r.sha.substring(0, 7) : r.sha;
+    final local = AppUpdate.buildSha.isEmpty && AppUpdate.buildNumber.isEmpty;
+    final remoteTag = r.runNumber != null
+        ? '#${r.runNumber}'
+        : (r.sha.length >= 7 ? r.sha.substring(0, 7) : r.sha);
     final message = same
-        ? '已是最新构建($sha)。'
+        ? '已是最新构建($remoteTag)。'
         : local
-            ? '本地构建无法自动比对。云端构建:$sha,'
+            ? '本机是 ${AppUpdate.buildLabel},无法自动比对。云端构建:$remoteTag,'
               '${selected == null ? '但没有可下载的 APK' : '可下载后覆盖安装'}。'
-            : '有新构建($sha)。下载后覆盖安装,源/收藏/进度全保留。';
+            : '本机 ${AppUpdate.buildLabel} → 云端 $remoteTag。'
+              '下载后覆盖安装,源/收藏/进度全保留。';
 
     await showDialog<void>(
       context: context,

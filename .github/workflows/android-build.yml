@@ -108,13 +108,15 @@ jobs:
 
       # BUILD_SHA 注进包里:App「我的 → 检查更新」拿它和 latest Release
       # 的 target_commitish 比对,判断是否已有新构建。
+      # BUILD_NUMBER = CI run_number,每次 push 自动 +1:打在 APK 里、
+      # Release 标题上,「检查更新」和「关于」页展示 —— 比 sha 好认好记。
       # GATE_MASTER_KEY = 门锁的永久主密钥(仓库 Secret,没配则该兜底不启用):
       # 当周验证码推送失败时,输它照样解锁,自己不会被锁在门外。
       - name: 构建 APK（按架构拆分）
-        run: flutter build apk --release --split-per-abi --dart-define=BUILD_SHA=${{ github.sha }} --dart-define=GATE_MASTER_KEY=${{ secrets.GATE_MASTER_KEY }}
+        run: flutter build apk --release --split-per-abi --dart-define=BUILD_SHA=${{ github.sha }} --dart-define=BUILD_NUMBER=${{ github.run_number }} --dart-define=GATE_MASTER_KEY=${{ secrets.GATE_MASTER_KEY }}
 
       - name: 构建 APK（通用包）
-        run: flutter build apk --release --dart-define=BUILD_SHA=${{ github.sha }} --dart-define=GATE_MASTER_KEY=${{ secrets.GATE_MASTER_KEY }}
+        run: flutter build apk --release --dart-define=BUILD_SHA=${{ github.sha }} --dart-define=BUILD_NUMBER=${{ github.run_number }} --dart-define=GATE_MASTER_KEY=${{ secrets.GATE_MASTER_KEY }}
 
       - name: 列出产物
         run: ls -lh build/app/outputs/flutter-apk/
@@ -160,8 +162,8 @@ jobs:
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
           gh release create latest \
             --target "$GITHUB_SHA" \
-            --title "AllVideo 最新构建" \
-            --notes "自动构建。提交 ${GITHUB_SHA:0:7} · $(date -u '+%Y-%m-%d %H:%M UTC')。装 arm64-v8a 包,覆盖安装保留数据。签名指纹: ${CERT_SHA}(与上次一致 = 直接覆盖安装)" \
+            --title "AllVideo 构建#${{ github.run_number }}" \
+            --notes "自动构建。构建 #${{ github.run_number }} · 提交 ${GITHUB_SHA:0:7} · $(date -u '+%Y-%m-%d %H:%M UTC')。装 arm64-v8a 包,覆盖安装保留数据。签名指纹: ${CERT_SHA}(与上次一致 = 直接覆盖安装)" \
             build/app/outputs/flutter-apk/app-release.apk \
             build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
             build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \

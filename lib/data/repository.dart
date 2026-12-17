@@ -88,6 +88,19 @@ class Repository {
     await db.delete('sources', where: 'id = ?', whereArgs: [id]);
   }
 
+  /// 批量删源(测活清理用)。删 N 个只标一次全量、由调用方刷一次,
+  /// 别走 N 次 deleteSource —— 每次都全量 reload 会把界面拖死。
+  Future<void> deleteSources(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final db = await _db;
+    _touchAll();
+    final batch = db.batch();
+    for (final id in ids) {
+      batch.delete('sources', where: 'id = ?', whereArgs: [id]);
+    }
+    await batch.commit(noResult: true);
+  }
+
   // ------------------------------------------------------------------ items
 
   Future<List<MediaItem>> items({String? sourceId}) async {

@@ -404,6 +404,13 @@ class LibraryState extends ChangeNotifier {
     await Future.wait([reloadItems(), reloadSources()]);
   }
 
+  /// 批量删源(测活清理):一次提交,一次刷新。
+  Future<int> deleteSources(List<String> ids) async {
+    await repository.deleteSources(ids);
+    await Future.wait([reloadItems(), reloadSources()]);
+    return ids.length;
+  }
+
   Future<Source> addApiSource({
     required String name,
     required String baseUrl,
