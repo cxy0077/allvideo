@@ -357,26 +357,33 @@ class _SettingsBody extends StatelessWidget {
                     const SizedBox(height: 10),
                     const Text('下载哪个包(选择会记住):',
                         style: TextStyle(color: Colors.white38, fontSize: 12)),
+                    // 不用 RadioListTile:groupValue/onChanged 在新版 Flutter
+                    // 已废弃(和 _pickRate 同一条注意事项),ListTile 自己画勾。
                     for (final a in apks)
-                      RadioListTile<String>(
-                        value: a.name,
-                        groupValue: selected?.name,
+                      ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
                         title: Text(a.name,
-                            style: const TextStyle(
-                                color: Colors.white70, fontSize: 12.5)),
+                            style: TextStyle(
+                                color: a.name == selected?.name
+                                    ? const Color(0xFF00CC36)
+                                    : Colors.white70,
+                                fontSize: 12.5,
+                                fontWeight: a.name == selected?.name
+                                    ? FontWeight.w600
+                                    : FontWeight.normal)),
                         subtitle: Text(
                             '${(a.size / 1048576).toStringAsFixed(1)} MB · '
                             '${a.name.contains('arm64-v8a') ? '绝大多数手机' : a.name.contains('release') ? '通用包,全架构' : a.name.contains('x86') ? '模拟器' : '老 32 位设备'}',
                             style: const TextStyle(
                                 color: Colors.white38, fontSize: 11)),
-                        onChanged: (v) {
-                          if (v == null) return;
+                        trailing: a.name == selected?.name
+                            ? const Icon(Icons.check,
+                                size: 18, color: Color(0xFF00CC36))
+                            : null,
+                        onTap: () {
                           setDialog(() {
-                            for (final a in apks) {
-                              if (a.name == v) selected = a;
-                            }
+                            selected = a;
                           });
                         },
                       ),
@@ -385,7 +392,7 @@ class _SettingsBody extends StatelessWidget {
                       padding: const EdgeInsets.only(top: 8),
                       child: Text(
                           '包:${selected!.name}'
-                          '(${(selected.size / 1048576).toStringAsFixed(1)} MB)',
+                          '(${(selected!.size / 1048576).toStringAsFixed(1)} MB)',
                           style: const TextStyle(
                               color: Colors.white38, fontSize: 12)),
                     ),

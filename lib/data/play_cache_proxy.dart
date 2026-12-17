@@ -7,7 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/aes128.dart';
-import '../core/hls.dart' show HlsPlaylist, parseHlsPlaylist;
+import '../core/hls.dart' show parseHlsPlaylist;
 import '../models/models.dart' show fnv1a;
 
 /// 边看边缓存的本地代理(「网络时好时坏」的解法)。
