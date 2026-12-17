@@ -30,6 +30,15 @@ class LibraryState extends ChangeNotifier {
   bool _autoScanFolders = true;
   Map<String, String> _lastSeriesSource = const {};
 
+  /// 跳过片头/片尾(秒,0=关)。片头:剧集从第 N 秒起播;
+  /// 片尾:距结尾不足 N 秒提前收尾(自动连播开着就进下一集)。
+  int _introSkipSec = 0;
+  int _outroSkipSec = 0;
+
+  /// 边看边缓存:HLS 走本地代理,分片先落盘再播(断网能播已缓存部分,
+  /// 后台顺手把整集提前拉完)。
+  bool _prefetchEnabled = true;
+
   bool get loading => _loading;
   List<Source> get sources => _sources;
 
@@ -41,6 +50,9 @@ class LibraryState extends ChangeNotifier {
   bool get autoplayNext => _autoplayNext;
   int get resumeThresholdSec => _resumeThresholdSec;
   bool get autoScanFolders => _autoScanFolders;
+  int get introSkipSec => _introSkipSec;
+  int get outroSkipSec => _outroSkipSec;
+  bool get prefetchEnabled => _prefetchEnabled;
 
   List<MediaItem> get items => _items;
 
@@ -154,6 +166,9 @@ class LibraryState extends ChangeNotifier {
       repository.getSetting('resume_threshold'),
       repository.getBool('auto_scan_folders', fallback: true),
       repository.getSetting('series_last_source'),
+      repository.getSetting('intro_skip_sec'),
+      repository.getSetting('outro_skip_sec'),
+      repository.getBool('prefetch_enabled', fallback: true),
     ]);
     _items = results[0] as List<MediaItem>;
     _sources = results[1] as List<Source>;
@@ -161,6 +176,9 @@ class LibraryState extends ChangeNotifier {
     _resumeThresholdSec = int.tryParse(results[3] as String? ?? '') ?? 20;
     _autoScanFolders = results[4] as bool;
     _lastSeriesSource = _decodeStringMap(results[5] as String?);
+    _introSkipSec = int.tryParse(results[6] as String? ?? '') ?? 0;
+    _outroSkipSec = int.tryParse(results[7] as String? ?? '') ?? 0;
+    _prefetchEnabled = results[8] as bool;
     _loading = false;
     notifyListeners();
 
@@ -384,6 +402,24 @@ class LibraryState extends ChangeNotifier {
     _resumeThresholdSec = seconds;
     notifyListeners();
     await repository.setSetting('resume_threshold', seconds.toString());
+  }
+
+  Future<void> setIntroSkip(int seconds) async {
+    _introSkipSec = seconds;
+    notifyListeners();
+    await repository.setSetting('intro_skip_sec', seconds.toString());
+  }
+
+  Future<void> setOutroSkip(int seconds) async {
+    _outroSkipSec = seconds;
+    notifyListeners();
+    await repository.setSetting('outro_skip_sec', seconds.toString());
+  }
+
+  Future<void> setPrefetchEnabled(bool v) async {
+    _prefetchEnabled = v;
+    notifyListeners();
+    await repository.setBool('prefetch_enabled', v);
   }
 
   /// 清空媒体库但【保留源】—— 用户改的口径:重新配一套源麻烦,

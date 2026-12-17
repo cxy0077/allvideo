@@ -61,6 +61,58 @@ class _SettingsBody extends StatelessWidget {
                 ),
               ),
             ),
+            const Divider(height: 1, color: Colors.white10),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              title: const Text('跳过片头', style: _titleStyle),
+              subtitle: Text(
+                  state.introSkipSec == 0 ? '关(每集从第 0 秒播)' : '每集起播直接从第 ${state.introSkipSec} 秒开始',
+                  style: _subtitleStyle),
+              trailing: SizedBox(
+                width: 140,
+                child: Slider(
+                  value: state.introSkipSec.toDouble().clamp(0, 300),
+                  min: 0,
+                  max: 300,
+                  divisions: 60,
+                  label: state.introSkipSec == 0 ? '关' : '${state.introSkipSec}s',
+                  onChanged: (v) => state.setIntroSkip(v.round()),
+                ),
+              ),
+            ),
+            const Divider(height: 1, color: Colors.white10),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              title: const Text('跳过片尾', style: _titleStyle),
+              subtitle: Text(
+                  state.outroSkipSec == 0
+                      ? '关(播到最后一秒)'
+                      : '距结尾 ${state.outroSkipSec} 秒时自动收尾'
+                          '(自动连播开着则直接进下一集)',
+                  style: _subtitleStyle),
+              trailing: SizedBox(
+                width: 140,
+                child: Slider(
+                  value: state.outroSkipSec.toDouble().clamp(0, 300),
+                  min: 0,
+                  max: 300,
+                  divisions: 60,
+                  label: state.outroSkipSec == 0 ? '关' : '${state.outroSkipSec}s',
+                  onChanged: (v) => state.setOutroSkip(v.round()),
+                ),
+              ),
+            ),
+            const Divider(height: 1, color: Colors.white10),
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              value: state.prefetchEnabled,
+              onChanged: state.setPrefetchEnabled,
+              title: const Text('边看边缓存', style: _titleStyle),
+              subtitle: const Text(
+                  '在线视频(m3u8)播放时先落盘再看:断网也能播已缓存的部分,'
+                  '后台顺手把整集提前拉完;重看不耗流量',
+                  style: _subtitleStyle),
+            ),
           ],
         ),
 
@@ -343,8 +395,9 @@ class _StatRow extends StatelessWidget {
       );
 }
 
-/// 存储占用:离线缓存 + 海报缓存的大小、一键清理。
-/// 进页面异步量一次(目录递归统计有成本,不做 build 里)。
+/// 存储管理:体积一览 + 显式的清理按钮(用户要求:「我的」tab 下要有
+/// 一个清空视频缓存的按钮,别藏在菜单里)。进页面异步量一次
+/// (目录递归统计有成本,不做 build 里)。
 class _StorageRow extends StatefulWidget {
   const _StorageRow({required this.state});
   final LibraryState state;
@@ -354,7 +407,8 @@ class _StorageRow extends StatefulWidget {
 }
 
 class _StorageRowState extends State<_StorageRow> {
-  int? _cacheBytes;
+  int? _cacheBytes; // 整个 downloads/(含播放预缓存)
+  int? _prefetchBytes; // 其中的播放预缓存部分
   int? _posterBytes;
 
   @override
@@ -366,21 +420,30 @@ class _StorageRowState extends State<_StorageRow> {
   Future<void> _measure() async {
     final results = await Future.wait([
       DownloadManager.cacheSizeBytes(),
+      DownloadManager.prefetchSizeBytes(),
       PosterCache.sizeBytes(),
     ]);
     if (!mounted) return;
     setState(() {
       _cacheBytes = results[0];
-      _posterBytes = results[1];
+      _prefetchBytes = results[1];
+      _posterBytes = results[2];
     });
   }
 
   static String _mb(int? bytes) =>
       bytes == null ? '统计中…' : '${(bytes / 1048576).toStringAsFixed(1)} MB';
 
+  int? get _manualBytes {
+    final c = _cacheBytes;
+    final pf = _prefetchBytes;
+    if (c == null || pf == null) return null;
+    final v = c - pf;
+    return v < 0 ? 0 : v;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final cache = _cacheBytes;
     return Column(
       children: [
         ListTile(
@@ -388,29 +451,29 @@ class _StorageRowState extends State<_StorageRow> {
           leading: const Icon(Icons.sd_storage_outlined, color: Colors.white54),
           title: const Text('存储占用', style: _titleStyle),
           subtitle: Text(
-              '离线缓存 ${_mb(_cacheBytes)} · 海报缓存 ${_mb(_posterBytes)}',
+              '离线缓存 ${_mb(_manualBytes)} · 播放缓存 ${_mb(_prefetchBytes)} · 海报 ${_mb(_posterBytes)}',
               style: _subtitleStyle),
-          // 离线缓存清了就没了(要重新下载),海报缓存随时可再生 ——
-          // 小动作直接做,大动作给确认框。
-          trailing: PopupMenuButton<String>(
-            color: kElevatedSurfaceColor,
-            icon: const Icon(Icons.more_vert, color: Colors.white38),
-            onSelected: (v) {
-              if (v == 'poster') unawaited(_clearPosters());
-              if (v == 'cache') unawaited(_clearCache());
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(
-                  value: 'poster',
-                  child: _MenuRow(Icons.image_outlined, '清海报缓存(可再生)')),
-              PopupMenuItem(
-                  value: 'cache',
-                  child: _MenuRow(Icons.download_done_outlined, '清离线缓存(重新下)')),
-            ],
-          ),
         ),
-        if (cache != null && cache > 0)
-          const Divider(height: 1, color: Colors.white10),
+        const Divider(height: 1, color: Colors.white10),
+        // 视频缓存清了就没了(要重新下载)—— 确认框;海报缓存随时
+        // 可再生,直接清。
+        ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+          leading: const Icon(Icons.delete_sweep_outlined, color: Color(0xFFFF6B6B)),
+          title: const Text('清空视频缓存',
+              style: TextStyle(color: Color(0xFFFF6B6B), fontSize: 15)),
+          subtitle: const Text('播放预缓存 + 手动下载的离线缓存,含库里的「离线缓存」条目',
+              style: _subtitleStyle),
+          onTap: () => unawaited(_clearVideoCache()),
+        ),
+        const Divider(height: 1, color: Colors.white10),
+        ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+          leading: const Icon(Icons.image_not_supported_outlined, color: Colors.white54),
+          title: const Text('清空海报缓存', style: _titleStyle),
+          subtitle: const Text('封面图缓存,清了下次加载自动重下', style: _subtitleStyle),
+          onTap: () => unawaited(_clearPosters()),
+        ),
       ],
     );
   }
@@ -423,17 +486,18 @@ class _StorageRowState extends State<_StorageRow> {
         .showSnackBar(const SnackBar(content: Text('海报缓存已清空,下次加载重新下载')));
   }
 
-  Future<void> _clearCache() async {
+  Future<void> _clearVideoCache() async {
     final messenger = ScaffoldMessenger.of(context);
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
         backgroundColor: kElevatedSurfaceColor,
-        title: const Text('清空离线缓存?'),
+        title: const Text('清空视频缓存?'),
         content: Text(
-            '已缓存的视频文件(${_mb(_cacheBytes)})和库里的「离线缓存」条目会一起删除,'
-            '想再看需要重新下载。收藏和在线观看不受影响。',
+            '正在播的这一集的预缓存(${_mb(_prefetchBytes)})、手动下载的离线缓存'
+            '(${_mb(_manualBytes)})和库里的「离线缓存」条目会一起删除,'
+            '想再看需要重新下载/重新缓存。收藏、观看进度和在线播放不受影响。',
             style: const TextStyle(color: Colors.white54, height: 1.6)),
         actions: [
           TextButton(
@@ -452,22 +516,6 @@ class _StorageRowState extends State<_StorageRow> {
     await widget.state.reloadItems();
     await _measure();
     if (!mounted) return;
-    messenger.showSnackBar(const SnackBar(content: Text('离线缓存已清空')));
+    messenger.showSnackBar(const SnackBar(content: Text('视频缓存已清空')));
   }
-}
-
-/// 设置页弹层菜单的一行(图标 + 文字)。
-class _MenuRow extends StatelessWidget {
-  const _MenuRow(this.icon, this.text);
-  final IconData icon;
-  final String text;
-
-  @override
-  Widget build(BuildContext context) => Row(
-        children: [
-          Icon(icon, size: 18, color: Colors.white70),
-          const SizedBox(width: 10),
-          Text(text, style: const TextStyle(fontSize: 13.5, color: Colors.white)),
-        ],
-      );
 }

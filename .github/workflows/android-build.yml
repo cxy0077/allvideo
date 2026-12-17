@@ -74,6 +74,13 @@ jobs:
           fi
           mkdir -p ~/.android
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
+          # 硬校验:解码出来必须是「口令 android / 别名 androiddebugkey」的合法密钥库。
+          # 贴坏就红脸拒绝,而不是静默回落到随机签名 —— 静默回落的表现是
+          # 「构建全绿但每次装新包都要卸载」,那种锅最难查。
+          if ! keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            echo "::error::KEYSTORE_BASE64 解出来的不是合法 debug 密钥库(需要:JKS、别名 androiddebugkey、口令 android)。请重新全选复制 allvideo-signing/debug.keystore.base64.txt 的内容贴进 secret"
+            exit 1
+          fi
           ls -l ~/.android/debug.keystore
 
       # 生成 android/ 平台工程、补权限、改 minSdk/compileSdk、拉依赖
@@ -110,6 +117,23 @@ jobs:
       - name: 列出产物
         run: ls -lh build/app/outputs/flutter-apk/
 
+      # 提取 APK 签名证书指纹(SHA-256)进环境变量,Release 说明里带上:
+      # 更新时和上一次比对 —— 一致就能覆盖安装(数据保留),不一致才要
+      # 卸载。把「签名是否固定」从体感变成肉眼可验证的事实。
+      - name: 提取 APK 签名指纹
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | tail -1 || true)
+          CERT_SHA=""
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            CERT_SHA=$("$APKSIGNER" print-certs build/app/outputs/flutter-apk/app-arm64-v8a-release.apk 2>/dev/null | grep -o 'SHA-256 digest: [0-9a-f]*' | head -1 | cut -d' ' -f3)
+          fi
+          if [ -z "$CERT_SHA" ]; then
+            CERT_SHA="(未能提取,见构建日志)"
+            echo "::warning::apksigner 不可用或提取失败"
+          fi
+          echo "本包签名指纹: $CERT_SHA"
+          echo "CERT_SHA=$CERT_SHA" >> "$GITHUB_ENV"
+
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
@@ -135,7 +159,7 @@ jobs:
           gh release create latest \
             --target "$GITHUB_SHA" \
             --title "AllVideo 最新构建" \
-            --notes "自动构建。提交 ${GITHUB_SHA:0:7} · $(date -u '+%Y-%m-%d %H:%M UTC')。装 arm64-v8a 包,覆盖安装保留数据。" \
+            --notes "自动构建。提交 ${GITHUB_SHA:0:7} · $(date -u '+%Y-%m-%d %H:%M UTC')。装 arm64-v8a 包,覆盖安装保留数据。签名指纹: ${CERT_SHA}(与上次一致 = 直接覆盖安装)" \
             build/app/outputs/flutter-apk/app-release.apk \
             build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
             build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \

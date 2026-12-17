@@ -128,6 +128,7 @@ class DownloadManager extends ChangeNotifier {
   }
 
   /// 清空离线缓存目录(文件层面;库里的「离线缓存」条目由调用方一并删)。
+  /// 注意:整个 downloads/ 都删 —— 连同里面的 prefetch/(边看边缓存)。
   static Future<void> clearCacheDir() async {
     try {
       final dir = Directory(
@@ -136,6 +137,23 @@ class DownloadManager extends ChangeNotifier {
         await dir.delete(recursive: true);
       }
     } catch (_) {}
+  }
+
+  /// 边看边缓存(播放预缓存)目录体积。cacheSizeBytes 统计的是整个
+  /// downloads/,含本目录 —— 展示时用它拆出「离线缓存 / 播放缓存」。
+  static Future<int> prefetchSizeBytes() async {
+    try {
+      var n = 0;
+      final dir = Directory(p.join(
+          (await getApplicationSupportDirectory()).path, 'downloads', 'prefetch'));
+      if (!await dir.exists()) return 0;
+      await for (final e in dir.list()) {
+        if (e is File) n += await e.length();
+      }
+      return n;
+    } catch (_) {
+      return 0;
+    }
   }
 
   /// 开始下载。返回 null 表示已入队；返回字符串表示拒绝原因（直接给用户看）。

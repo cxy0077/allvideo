@@ -108,6 +108,25 @@ class Repository {
     return MediaItem.fromMap(rows.first);
   }
 
+  /// 按 id 批量取条目(播放页进页回填进度/收藏用)。
+  /// IN 查询按 400 个一片分片 —— SQLite 默认变量上限 999,几百集的
+  /// 选集列表一次塞进去会炸。
+  Future<Map<String, MediaItem>> itemsByIds(List<String> ids) async {
+    final db = await _db;
+    final out = <String, MediaItem>{};
+    for (var i = 0; i < ids.length; i += 400) {
+      final end = i + 400 < ids.length ? i + 400 : ids.length;
+      final chunk = ids.sublist(i, end);
+      final qs = List.filled(chunk.length, '?').join(',');
+      final rows = await db.query('items', where: 'id IN ($qs)', whereArgs: chunk);
+      for (final r in rows) {
+        final m = MediaItem.fromMap(r);
+        out[m.id] = m;
+      }
+    }
+    return out;
+  }
+
   Future<void> setFavorite(String id, bool value) async {
     final db = await _db;
     _touch(id);

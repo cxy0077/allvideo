@@ -19,6 +19,7 @@ import '../data/api_client.dart';
 import '../data/llm_chat.dart';
 import '../data/llm_mapper.dart';
 import '../data/quality.dart';
+import '../data/play_cache_proxy.dart';
 import '../data/repository.dart';
 import '../data/source_health.dart';
 import '../data/subtitles.dart';
@@ -54,6 +55,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   late LibraryState _state;
   late bool _autoplayNext;
   late int _resumeThresholdSec;
+
+  /// 边看边缓存的本地代理(见 play_cache_proxy.dart)。每次起播/换源/
+  /// 切档重建(请求头档位可能变了),磁盘缓存跨会话复用。
+  PlayCacheProxy? _proxy;
+  late bool _prefetchEnabled;
 
   /// widget.items 的 State 内可变副本。换源会整体替换这份列表 ——
   /// 选集墙 / 上下一集 / 自动连播读的都是它，替换后自动落到新源上。
@@ -99,6 +105,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// mpv 会把 sub-delay 重置回 0,所以存字段、每次 _open 后重放。
   int _subDelayMs = 0;
 
+  /// 跳过片头/片尾(秒,0=关)。进页时从 LibraryState 读快照。
+  late int _introSkipSec;
+  late int _outroSkipSec;
+
+  /// 片尾自动跳已为哪条条目触发过(一集只跳一次;_open 换集时清)。
+  String? _outroFiredFor;
+
   /// 全局字幕开关（kv 'subtitles_enabled' 持久化，默认开）。
   /// 与「字幕轨」单次选择的区别：开关在每次起播后都压掉字幕轨，
   /// 记住之后切集/连播/换源/切清晰度全都跟随，不用每集手动关。
@@ -129,6 +142,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _state = state;
     _autoplayNext = state.autoplayNext;
     _resumeThresholdSec = state.resumeThresholdSec;
+    _introSkipSec = state.introSkipSec;
+    _outroSkipSec = state.outroSkipSec;
+    _prefetchEnabled = state.prefetchEnabled;
     _apiSources = state.apiSources;
 
     // 健康度快照异步读一次,换源候选排序用
@@ -146,6 +162,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     // 放到首帧之后再 open：_open 里有 setState，在 initState 里同步调用不安全。
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      // 进页先把 DB 里的进度/收藏回填到条目快照上(搜索/选集并集入口的
+      // 快照不带历史进度,不回填的话看过的集从头播)。必须赶在第一次
+      // _open 之前 —— 续播判断读的就是这份快照。
+      await _hydrateProgressFromDb();
       if (!mounted) return;
       // mpv 属性必须赶在第一次 open 之前设好 —— load-unsafe-playlist 在
       // loadfile 展开播放列表那一刻就会被检查，晚一步照样报 unsafe。
@@ -168,6 +189,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
   ///    不存在的属性 mpv 只会静默忽略，不会抛。
   /// 2. force-seekable：部分 HTTP 直链不声明 Range 支持，mpv 判为不可
   ///    seek，快进/快退点了毫无反应；强制可 seek 后靠解复用缓存跳转。
+  /// 3. 流畅度四件套（2026-12-17「网速不差还卡」的两类根源）：
+  ///    - hwdec=auto-safe：mpv 默认**软解**，1080P/H.265 在手机上必掉帧
+  ///      （「画面一顿一顿但进度在走」就是它）；auto-safe 能硬解就硬解，
+  ///      选不出安全方式自动回落软解，不会花屏；
+  ///    - demuxer-readahead-secs=30：默认只往前备几秒，HLS 一个分片一个
+  ///      请求，带宽再大、单请求往返延迟一抖就断流停等（「转圈等缓冲」），
+  ///      备 30 秒抗抖；
+  ///    - demuxer-max-bytes / -back-bytes：缓存上限与回看窗口
+  ///      （短距离回退不用重新拉）；
+  ///    - stream-lavf-o 重连：采集站 CDN 偶发掐断连接，默认直接卡死，
+  ///      自动重连比换源兜底便宜得多。
   ///
   /// 注意：这里【不设】全局 user-agent/referrer。历史上设过全局浏览器 UA，
   /// 结果一批 CDN 对浏览器 UA 返回 HTML 引导页而不是视频流，mpv 报
@@ -180,9 +212,69 @@ class _PlayerScreenState extends State<PlayerScreen> {
       await platform.setProperty('load-unsafe-playlist', 'yes');
       await platform.setProperty('load-unsafe-playlists', 'yes');
       await platform.setProperty('force-seekable', 'yes');
+      await platform.setProperty('hwdec', 'auto-safe');
+      await platform.setProperty('demuxer-readahead-secs', '30');
+      await platform.setProperty('demuxer-max-bytes', '268435456'); // 256MiB
+      await platform.setProperty('demuxer-max-back-bytes', '67108864'); // 64MiB
+      await platform.setProperty(
+          'stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');
     } catch (_) {
       // 设置失败不挡播放，最多维持 mpv 默认行为。
     }
+  }
+
+  /// 把 DB 里的进度/时长/收藏回填到进页时传入的条目快照。
+  ///
+  /// 播放页的 items 常来自「现场构建」的列表(聚合搜索结果、选集并集、
+  /// 网页嗅探直链),快照里的进度永远是 0 —— 不回填的话,看过的集从
+  /// 这些入口进去都从头播,收藏图标也不亮(2026-12-17 用户实测:
+  /// 「观看过的切换源、刷新都是从头播放」)。批量一次 IN 查询,
+  /// 分片防超 SQLite 参数上限。
+  Future<void> _hydrateProgressFromDb() async {
+    if (_items.isEmpty) return;
+    try {
+      final dbItems = await _repo.itemsByIds([for (final e in _items) e.id]);
+      if (dbItems.isEmpty) return;
+      var touched = false;
+      for (var i = 0; i < _items.length; i++) {
+        final db = dbItems[_items[i].id];
+        if (db == null) continue;
+        final cur = _items[i];
+        if (db.progressMs <= cur.progressMs &&
+            db.durationMs <= cur.durationMs &&
+            db.favorite == cur.favorite) {
+          continue;
+        }
+        _items[i] = cur.copyWith(
+          progressMs: db.progressMs > cur.progressMs ? db.progressMs : cur.progressMs,
+          durationMs: db.durationMs > cur.durationMs ? db.durationMs : cur.durationMs,
+          favorite: db.favorite || cur.favorite,
+          lastPlayedAt: db.lastPlayedAt ?? cur.lastPlayedAt,
+          playCount: db.playCount > cur.playCount ? db.playCount : cur.playCount,
+        );
+        touched = true;
+      }
+      if (touched && mounted) setState(() {});
+    } catch (_) {
+      // 回填失败不挡播放,大不了维持从头播的老行为
+    }
+  }
+
+  /// 当前地址要不要走边看边缓存代理:开关开着 + http(s) + m3u8/m3u 扩展名。
+  /// 每次调用都换一个新代理(旧代理停掉 —— 请求头档位/地址可能变了),
+  /// 磁盘缓存按上游 URL 哈希落盘,跨代理实例/跨会话复用。
+  Future<String> _proxyUrlFor(String url, Map<String, String> headers) async {
+    final old = _proxy;
+    _proxy = null;
+    if (old != null) unawaited(old.stop());
+    if (!_prefetchEnabled) return url;
+    if (!url.startsWith('http://') && !url.startsWith('https://')) return url;
+    final plain = url.toLowerCase().split('?').first;
+    if (!plain.endsWith('.m3u8') && !plain.endsWith('.m3u')) return url;
+    final proxy = await PlayCacheProxy.start(url, headers);
+    if (proxy == null) return url;
+    _proxy = proxy;
+    return proxy.localUrl;
   }
 
   void _bind() {
@@ -196,6 +288,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 起播 1 秒左右顺手截本地视频首帧(有 _thumbTriedId 挡着,只试一次)
       if (p > const Duration(milliseconds: 900)) {
         unawaited(_maybeCaptureThumb());
+      }
+      // 跳过片尾:距结尾不足设定秒数提前收尾(开自动连播→直接进下一集,
+      // 关了→本集标为看完停住)。放在「隐藏控制条跳过重绘」之前 ——
+      // 它不依赖 UI,不能被跳过。15 秒守卫防超短片被秒跳。
+      if (_outroSkipSec > 0 &&
+          _outroFiredFor != _current.id &&
+          _duration > Duration.zero &&
+          p > const Duration(seconds: 15) &&
+          _duration - p <= Duration(seconds: _outroSkipSec)) {
+        _outroFiredFor = _current.id;
+        unawaited(_onCompleted());
+        return;
+      }
+      // 控制条隐藏时跳过重绘:位置流每秒触发几十次,每次 setState 都
+      // 重建整个覆盖层(顶栏/底栏/进度条),和视频渲染抢 UI 线程 ——
+      // 沉浸播放掉帧的经典来源。字段照常更新(看门狗/存进度都读它),
+      // 控制条一出来下一个 tick 自然刷上。
+      if (!_controlsVisible) {
+        _position = p;
+        return;
       }
       setState(() => _position = p);
     }));
@@ -245,6 +357,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // 请求头档位：正常路径每次起播都从 0 档重来；
       // 只有「换头重试」(_handlePlayError) 传 resetProfile:false 保留已升档的值。
       if (resetProfile) _headerProfile = 0;
+      // 新的一集:片尾自动跳的守卫撤掉
+      _outroFiredFor = null;
     });
 
     Duration? start = forceStart;
@@ -255,13 +369,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (p > const Duration(seconds: 15) && (d - p) > tail) start = p;
     }
 
+    // 跳过片头:从 0 开始的起播(新的一集 / 重看)直接从第 N 秒进。
+    // 续播位置本来就在片头之后的不受影响(start 已非空);
+    // 单文件(电影)不跳 —— 片头语义只在剧集列表里有。
+    if (start == null && _introSkipSec > 0 && _items.length > 1) {
+      start = Duration(seconds: _introSkipSec);
+    }
+
     // 请求头按档位随 Media 传入(不用全局 mpv 属性):不同 CDN 脾气相反 ——
     // 有的见 libmpv UA 就 403,有的见浏览器 UA 就给 HTML 引导页。
     final headers = _playHeadersFor(item);
 
+    // 边看边缓存:HLS 走本地代理 —— 分片先落盘再喂给 mpv,断网也能
+    // 播已缓存的部分,后台顺手把整集提前拉完。非 HLS/关了开关/代理
+    // 起不来,一律回落直连,绝不因缓存挡播放。
+    final playUrl = await _proxyUrlFor(item.mediaUrl, headers);
+
     try {
       await _player.open(
-        Media(item.mediaUrl, start: start, httpHeaders: headers),
+        Media(playUrl, start: start, httpHeaders: headers),
         play: true,
       );
     } catch (e) {
@@ -431,6 +557,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _onCompleted() async {
+    if (_items.isEmpty) return;
+    // 同一集的收尾只做一次:片尾自动跳和自然播完可能前后脚都到,
+    // 先到的占住守卫(_open 换集时会清)。
+    if (_outroFiredFor == _current.id) return;
+    _outroFiredFor = _current.id;
     await _save();
     if (!mounted) return;
     // 存成「进度 == 时长」，不是 0。
@@ -519,6 +650,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _hideTimer?.cancel();
     _flashTimer?.cancel();
     _stallTimer?.cancel();
+    _proxy?.stop();
     for (final s in _subs) {
       s.cancel();
     }
@@ -1600,9 +1732,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
     try {
       // 直播没有可续的时间轴，start 传 null；点播用 demuxer 级 start 直接
-      // 落在原位置（同 _open 里 Media 的用法，不是「从头播再 seek」）
+      // 落在原位置（同 _open 里 Media 的用法，不是「从头播再 seek」）。
+      // 档位地址同样走边看边缓存代理(和该档位分片共享磁盘缓存)。
+      final vUrl =
+          await _proxyUrlFor(v.url, _playHeaders ?? _current.httpHeaders);
       await _player.open(
-        Media(v.url, start: isLive ? null : pos,
+        Media(vUrl, start: isLive ? null : pos,
             httpHeaders: _playHeaders ?? _current.httpHeaders),
         play: wasPlaying,
       );
@@ -1624,8 +1759,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _showFlash('切换清晰度失败');
       // 兜底重开条目原始地址：宁可档位回到默认，也别停在黑屏
       try {
+        final backUrl =
+            await _proxyUrlFor(_current.mediaUrl, _playHeaders ?? _current.httpHeaders);
         await _player.open(
-          Media(_current.mediaUrl, start: isLive ? null : pos,
+          Media(backUrl, start: isLive ? null : pos,
               httpHeaders: _playHeaders ?? _current.httpHeaders),
           play: wasPlaying,
         );
@@ -1984,8 +2121,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
       setState(() { _switching = true; _switchingLabel = '正在其他源查找同一集…'; });
     }
 
-    final pos = _position;
-    final dur = _duration;
+    // 位置优先用「当前播放位置」;起播阶段换源(手动点得早、或起播失败
+    // 的自动换源/重解析)播放位置还是 0,回落到 DB 里存的进度 ——
+    // 看过的集换源也必须从原进度续,不能一换源就从头播。
+    // 看完的(isFinished)除外:那是「想重看」,从头播是本意。
+    var pos = _position;
+    var dur = _duration;
+    if (pos == Duration.zero && _current.hasProgress && !_current.isFinished) {
+      pos = Duration(milliseconds: _current.progressMs);
+      dur = Duration(milliseconds: _current.durationMs);
+    }
     final items = media.toPlayerItems(
       sourceKey: 'api:${sm.source.id}',
       sourceName: sm.source.name,
