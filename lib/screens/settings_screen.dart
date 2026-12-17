@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/format.dart';
 import '../core/nav.dart' show pickAndAddLocalVideos;
 import '../core/theme.dart';
 import '../data/downloader.dart';
 import '../data/poster_cache.dart';
+import '../data/repository.dart';
 import '../data/update_check.dart';
 import '../screens/api_log_screen.dart';
 import '../screens/sources_screen.dart';
@@ -198,6 +200,8 @@ class _SettingsBody extends StatelessWidget {
               label: '看过',
               value: '${state.items.where((e) => e.lastPlayedAt != null).length}',
             ),
+            const Divider(height: 1, color: Colors.white10),
+            _WatchStatRow(repo: state.repository),
           ],
         ),
 
@@ -238,6 +242,7 @@ class _SettingsBody extends StatelessWidget {
                 MaterialPageRoute<void>(builder: (_) => const ApiLogScreen()),
               ),
             ),
+            _CrashRow(repo: state.repository),
           ],
         ),
 
@@ -628,5 +633,118 @@ class _StorageRowState extends State<_StorageRow> {
     await _measure();
     if (!mounted) return;
     messenger.showSnackBar(const SnackBar(content: Text('视频缓存已清空')));
+  }
+}
+
+/// 观看时长统计(kv 里的累计/本周秒数,播放页每分钟落一次)。
+/// 异步读一次,不做 build 里。
+class _WatchStatRow extends StatefulWidget {
+  const _WatchStatRow({required this.repo});
+  final Repository repo;
+
+  @override
+  State<_WatchStatRow> createState() => _WatchStatRowState();
+}
+
+class _WatchStatRowState extends State<_WatchStatRow> {
+  int? _totalSecs;
+  int? _weekSecs;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final t = int.tryParse(await widget.repo.getSetting('watch_total_secs') ?? '') ?? 0;
+    final w = int.tryParse(await widget.repo.getSetting('watch_week_secs') ?? '') ?? 0;
+    if (!mounted) return;
+    setState(() {
+      _totalSecs = t;
+      _weekSecs = w;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final total = _totalSecs;
+    final week = _weekSecs;
+    final value = total == null
+        ? '统计中…'
+        : '累计 ${formatDuration(Duration(seconds: total))}'
+            '(本周 ${formatDuration(Duration(seconds: week ?? 0))})';
+    return _StatRow(label: '观看时长', value: value);
+  }
+}
+
+/// 上次崩溃/异常(仅 kv 里最近一条):点开看全文,可复制给排障。
+class _CrashRow extends StatefulWidget {
+  const _CrashRow({required this.repo});
+  final Repository repo;
+
+  @override
+  State<_CrashRow> createState() => _CrashRowState();
+}
+
+class _CrashRowState extends State<_CrashRow> {
+  String? _crash;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final v = await widget.repo.getSetting('last_crash');
+    if (!mounted) return;
+    setState(() => _crash = (v == null || v.isEmpty) ? null : v);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = _crash;
+    if (c == null) return const SizedBox.shrink();
+    final firstLine = c.split('\n').first;
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+      leading: const Icon(Icons.warning_amber_rounded, color: Color(0xFFFFB86B)),
+      title: const Text('上次异常', style: _titleStyle),
+      subtitle: Text(firstLine, maxLines: 1, overflow: TextOverflow.ellipsis,
+          style: _subtitleStyle),
+      onTap: () async {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+            backgroundColor: kElevatedSurfaceColor,
+            title: const Text('上次异常'),
+            content: SingleChildScrollView(
+              child: Text(c, style: const TextStyle(color: Colors.white54, fontSize: 12, height: 1.5)),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: c));
+                  Navigator.of(ctx).pop();
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(const SnackBar(content: Text('已复制,发给排障的人')));
+                },
+                child: const Text('复制全文'),
+              ),
+              TextButton(
+                onPressed: () async {
+                  await widget.repo.setSetting('last_crash', '');
+                  Navigator.of(ctx).pop();
+                  await _load();
+                },
+                child: const Text('清除'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 }

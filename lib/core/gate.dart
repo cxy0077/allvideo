@@ -45,10 +45,20 @@ class Gate {
     return ((a ^ b) % 1000000).toString().padLeft(6, '0');
   }
 
+  /// 永久主密钥:构建时 `--dart-define=GATE_MASTER_KEY=<secret>` 注入
+  /// (secret 名 GATE_MASTER_KEY,只存仓库 Secrets)。兜底场景:gate-mail
+  /// 推送哪天挂了/邮件没到,当周码拿不到 —— 有它在,输主密钥照样解锁,
+  /// 自己不会被锁在自家 App 外。没配(本地构建/PR)= 空 = 不启用。
+  /// ⚠️ 和当周码同一安全边界:它编进包里,能逆向的人能拿到 —— 这机制
+  /// 防的是顺手转发,不防逆向。
+  static const String masterKey = String.fromEnvironment('GATE_MASTER_KEY');
+
   /// 校验输入。【只认当周】:新码下发(周一 00:00)的瞬间旧码即作废。
-  /// 不留上周宽限 —— 用户明确要求,代价是周一没看到推送前 App 处于锁定态。
+  /// 不留上周宽限 —— 用户明确要求,代价是周一没看到推送前 App 处于锁定态
+  /// (输永久主密钥可破,见 [masterKey])。
   static bool verify(String input) {
     final c = input.trim();
+    if (masterKey.isNotEmpty && c == masterKey) return true;
     if (c.length != 6) return false;
     return c == codeForWeek(weekIndex());
   }

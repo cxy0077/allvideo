@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'core/gate.dart';
@@ -138,7 +140,8 @@ class _GateScreenState extends State<_GateScreen> {
                 const Text(
                   '验证码每周一发送到你的邮箱,\n'
                   '当周有效:新码下发的瞬间旧码作废,\n'
-                  '一次验证管到本周结束(下周一 00:00)。',
+                  '一次验证管到本周结束(下周一 00:00)。\n'
+                  '没收到当周推送时,输入永久主密钥也可以解锁。',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: Colors.white38, fontSize: 12.5, height: 1.6),
                 ),
@@ -188,6 +191,50 @@ class ShellScreen extends StatefulWidget {
 
 class _ShellScreenState extends State<ShellScreen> {
   int _tab = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    // 首次启动的功能速览(只弹一次):功能密度高但都藏在菜单里,
+    // 一张卡把「都在哪」讲清楚,比让人自己摸半天强。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_maybeShowIntro());
+    });
+  }
+
+  Future<void> _maybeShowIntro() async {
+    final state = LibraryState.of(context, listen: false);
+    if (await state.repository.getBool('intro_shown', fallback: false)) return;
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: kDialogRadius),
+        backgroundColor: kElevatedSurfaceColor,
+        title: const Text('功能速览'),
+        content: const SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _IntroRow(Icons.search, '分类页搜索会并行打你配的所有源,同一部剧并成一张卡(「N 源」角标)'),
+              _IntroRow(Icons.swap_horiz, '播放页顶栏「换源」:自动找其它源的同一集,带进度续播'),
+              _IntroRow(Icons.subtitles_outlined, '播放页「轨道」菜单:在线搜字幕 / 挂本地 .srt / ±0.5s 调延迟'),
+              _IntroRow(Icons.download_for_offline_outlined, '在线视频边看边缓存:断网也能播已缓存部分(设置里可关/限容量)'),
+              _IntroRow(Icons.touch_app_outlined, '长按画面 2× 临时倍速;双击两侧快进退;选集弹层可输集数跳转'),
+              _IntroRow(Icons.system_update_outlined, '「我的 → 检查更新」拿新包,直接覆盖安装,数据全保留'),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('开始用'),
+          ),
+        ],
+      ),
+    );
+    await state.repository.setBool('intro_shown', true);
+  }
 
   @override
   void didChangeDependencies() {
@@ -245,4 +292,27 @@ class _ShellScreenState extends State<ShellScreen> {
       ),
     );
   }
+}
+
+/// 功能速览的一行(图标 + 说明)。
+class _IntroRow extends StatelessWidget {
+  const _IntroRow(this.icon, this.text);
+  final IconData icon;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 7),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 18, color: const Color(0xFF86E086)),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(text,
+                  style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.5)),
+            ),
+          ],
+        ),
+      );
 }

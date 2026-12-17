@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../core/episode.dart';
 import '../core/format.dart';
+import '../core/gate.dart';
 import '../core/hls.dart';
 import '../core/llm_defaults.dart';
 import '../core/theme.dart';
@@ -132,7 +133,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// 收藏状态以本地覆盖为准 —— `widget.items` 是进播放页时的快照，
   /// 直接读 `_current.favorite` 会一直是旧值，图标点了不变。
   bool? _favOverride;
-  bool get _isFav => _favOverride ?? _current.favorite;
+  /// 收藏挂剧:进页快照可能不带收藏位,用「同剧任一条目已收藏」兜底,
+  /// 换源/换线路后图标照样亮。
+  bool get _isFav =>
+      _favOverride ??
+      (_current.favorite ||
+          _state.isSeriesFav(normalizeSeriesKey(_current.title)));
 
   @override
   void initState() {
@@ -454,6 +460,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (_subDelayMs != 0) unawaited(_applySubDelay());
     // speed 同理是逐文件属性:换集后重放记住的倍速
     if (_rate != 1.0) unawaited(_player.setRate(_rate));
+    // AB 循环是逐文件属性:换集清空,别把上一集的循环段带过来
+    unawaited(_clearAbLoop());
 
     await _repo.markPlaying(item.id);
     // 记住「这部剧最近用的源」:选集并集的默认线路 / 换源候选排序都认它
@@ -553,6 +561,50 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // 内存副本同步:选集墙的「看过/看到一半」标记读的是 _items,
     // 不同步的话本会话内重开选集墙看不到刚才的观看状态。
     _patchItemInPlace(id, pos, d);
+    // 观看时长统计:播放中每 5 秒 +5(不依赖位置,seek 不虚增),
+    // 内存攒着,每分钟和退出时落 kv 一次
+    if (_playing && !_scrubbing) {
+      _watchSecsBuffered += 5;
+      if (_watchSecsBuffered >= 60) unawaited(_flushWatchSecs());
+    }
+  }
+
+  // ------------------------------------------------------------ 观看统计
+
+  /// 本会话攒的观看秒数(每 60 秒落一次盘)。
+  int _watchSecsBuffered = 0;
+  int? _watchTotalCache;
+  int? _watchWeekCache;
+  int? _watchWeekIdCache;
+
+  /// kv 键:累计/本周观看秒数 + 本周编号(用 Gate 的周锚点,和门锁同界)。
+  static const _kWatchTotal = 'watch_total_secs';
+  static const _kWatchWeek = 'watch_week_secs';
+  static const _kWatchWeekId = 'watch_week_id';
+
+  Future<void> _flushWatchSecs() async {
+    final add = _watchSecsBuffered;
+    if (add <= 0) return;
+    _watchSecsBuffered = 0;
+    try {
+      _watchTotalCache ??=
+          int.tryParse(await _repo.getSetting(_kWatchTotal) ?? '') ?? 0;
+      final weekId = Gate.weekIndex();
+      if (_watchWeekIdCache != weekId) {
+        // 跨周:本周计数清零重新攒
+        _watchWeekIdCache = weekId;
+        _watchWeekCache = 0;
+      }
+      _watchWeekCache ??=
+          int.tryParse(await _repo.getSetting(_kWatchWeek) ?? '') ?? 0;
+      _watchTotalCache = _watchTotalCache! + add;
+      _watchWeekCache = _watchWeekCache! + add;
+      await _repo.setSetting(_kWatchTotal, _watchTotalCache.toString());
+      await _repo.setSetting(_kWatchWeek, _watchWeekCache.toString());
+      await _repo.setSetting(_kWatchWeekId, weekId.toString());
+    } catch (_) {
+      // 统计失败不影响任何东西
+    }
   }
 
   /// 只改内存里的那一条,不 setState(选集墙下次打开自然拿到新值)。
@@ -637,6 +689,55 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _scheduleHide();
   }
 
+  // ------------------------------------------------------------ AB 循环
+
+  /// A/B 循环复读(学外语/学舞/反复看某一段):设 A 点、B 点,mpv 在
+  /// 两点间循环;换集自动清空。位置存字段是为了按钮态显示。
+  Duration? _abLoopA;
+  Duration? _abLoopB;
+
+  Future<void> _setAbLoop(String which) async {
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+    try {
+      if (which == 'A') {
+        _abLoopA = _position;
+        await platform.setProperty('ab-loop-a', _position.inSeconds.toString());
+        _showFlash('A 点:${formatDuration(_position)}(再点 B 开始循环)');
+      } else if (which == 'B') {
+        final a = _abLoopA;
+        if (a == null) {
+          _showFlash('先设 A 点,再设 B 点');
+          return;
+        }
+        if (_position <= a) {
+          _showFlash('B 点要晚于 A 点');
+          return;
+        }
+        _abLoopB = _position;
+        await platform.setProperty('ab-loop-b', _position.inSeconds.toString());
+        _showFlash('AB 循环:${formatDuration(a)} → ${formatDuration(_position)}');
+      } else {
+        await _clearAbLoop();
+        _showFlash('AB 循环已清除');
+      }
+    } catch (_) {
+      // 该 mpv 构建没有这些属性:静默
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _clearAbLoop() async {
+    _abLoopA = null;
+    _abLoopB = null;
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+    try {
+      await platform.setProperty('ab-loop-a', 'no');
+      await platform.setProperty('ab-loop-b', 'no');
+    } catch (_) {}
+  }
+
   Future<void> _seekBy(Duration delta) async {
     // 时长未知不能一刀切当直播禁掉 seek：不少点播流（普通 m3u8 播放列表、
     // 元数据不全的 HLS）要播一阵才报出 duration，之前一律直接 return，
@@ -692,6 +793,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // 退出前把进度写回去。dispose 不能 await，但 sqflite 的写操作已经入队，
     // 加上播放中每 5 秒存一次，最多丢 5 秒。
     unawaited(_save());
+    unawaited(_flushWatchSecs()); // 不足一分钟的尾数也记上
     _saveTimer?.cancel();
     _hideTimer?.cancel();
     _flashTimer?.cancel();
@@ -1218,6 +1320,29 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
+  /// AB 循环的 A/B/清除 按钮字母版(激活态亮绿)。
+  Widget _abLoopButton(String label) {
+    final active = label == 'A'
+        ? _abLoopA != null
+        : label == 'B'
+            ? _abLoopB != null
+            : false;
+    return IconButton(
+      tooltip: label == '×' ? '清除 AB 循环' : '设 $label 循环点',
+      iconSize: 20,
+      visualDensity: VisualDensity.compact,
+      onPressed: () => unawaited(_setAbLoop(label)),
+      icon: Text(
+        label,
+        style: TextStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w700,
+          color: active ? const Color(0xFF00CC36) : Colors.white70,
+        ),
+      ),
+    );
+  }
+
   Widget _centerControls(List<MediaItem> items) {
     return AnimatedOpacity(
       opacity: _controlsVisible ? 1 : 0,
@@ -1340,24 +1465,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   ),
                 ),
                 IconButton(
-                  tooltip: _isFav ? '取消收藏' : '收藏',
+                  tooltip: _isFav ? '取消收藏(整部剧)' : '收藏(整部剧)',
                   iconSize: 20,
                   onPressed: () async {
                     final wasFav = _isFav;
                     // 用 setFavorite 写目标值，不能用 toggleFavorite ——
                     // 后者基于传入 item 的 favorite 取反，而 _current 是快照，
                     // 第二次点击会拿旧值再取反，导致永远取消不掉收藏。
+                    // setFavorite 现在挂剧:同剧名键的所有条目一起置位/清除。
                     await LibraryState.of(context, listen: false)
                         .setFavorite(_current.id, !wasFav);
                     if (!mounted) return;
                     setState(() => _favOverride = !wasFav);
-                    _showFlash(wasFav ? '已取消收藏' : '已收藏');
+                    _showFlash(wasFav ? '已取消收藏(整部剧)' : '已收藏(整部剧)');
                   },
                   icon: Icon(
                     _isFav ? Icons.favorite : Icons.favorite_border,
                     color: _isFav ? const Color(0xFFFF5C7A) : Colors.white,
                   ),
                 ),
+                _abLoopButton('A'),
+                _abLoopButton('B'),
+                if (_abLoopA != null || _abLoopB != null) _abLoopButton('×'),
               ],
             ),
           ],

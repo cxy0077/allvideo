@@ -27,6 +27,17 @@ Future<void> main() async {
   final repo = Repository(Db.instance.database);
   final state = LibraryState(repo);
 
+  // 崩溃日志:未捕获的异常落 kv(截断到 2000 字),设置 → 调试 →
+  // 「上次异常」里看。以后报问题不再是一句"闪退了",而是一行能定位的栈。
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+    unawaited(_recordCrash(repo, details.exceptionAsString()));
+  };
+  WidgetsBinding.instance.platformDispatcher.onError = (error, stack) {
+    unawaited(_recordCrash(repo, '$error\n$stack'));
+    return true; // 吞掉,不让它把进程带崩(和默认行为一致)
+  };
+
   // 源健康度统计(kv 里滚动窗口):聚合搜索顺手记,换源排序/源管理展示用。
   // 不接也只是没有统计,不影响任何主流程。
   SourceHealthStore.instance.attach(Db.instance.database);
@@ -39,4 +50,12 @@ Future<void> main() async {
   unawaited(state.load());
   // 库加载完看一眼自动备份:距上次超过一周就静默导一份到文档目录(保留 3 份)
   unawaited(state.load().then((_) => SourceBackup.autoBackupOnce(repo)));
+}
+
+/// 异常落盘:前缀时间戳,截断防爆 kv;写失败静默(异常钩子里不能再抛)。
+Future<void> _recordCrash(Repository repo, String text) async {
+  try {
+    final t = text.length > 2000 ? text.substring(0, 2000) : text;
+    await repo.setSetting('last_crash', '${DateTime.now()} | $t');
+  } catch (_) {}
 }

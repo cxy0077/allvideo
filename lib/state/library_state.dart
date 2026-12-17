@@ -101,10 +101,11 @@ class LibraryState extends ChangeNotifier {
       final bv = b.lastPlayedAt ?? b.addedAt;
       return bv.compareTo(av);
     });
-    // 「最近」视图(无搜索词)按剧名键去重:换源/换线路留下的旧条目
-    // 不去掉的话,同一部剧会把整个列表霸满。搜索时不去重 ——
-    // 搜集数时看到每一条更符合预期。
-    if (_filter == LibraryFilter.history && q.isEmpty) {
+    // 「最近」/「收藏」视图按剧名键去重:一部剧一行/一张卡 ——
+    // 收藏挂剧后,同剧的多源条目不该霸屏(收藏取并集,展示取代表)。
+    // 搜索「最近」时不去重 —— 搜集数时看到每一条更符合预期。
+    if ((_filter == LibraryFilter.history && q.isEmpty) ||
+        _filter == LibraryFilter.favorite) {
       final seen = <String>{};
       final deduped = <MediaItem>[];
       for (final e in list) {
@@ -300,6 +301,18 @@ class LibraryState extends ChangeNotifier {
     notifyListeners();
   }
 
+  // -------------------------------------------------------- 收藏挂「剧」
+
+  /// 已收藏的剧集键集合(normalizeSeriesKey(title))。
+  /// 「收藏挂剧不挂条目」的语义靠它表达:同剧任意一条目收藏 =
+  /// 整部剧收藏,换源/换线路后图标照样亮。
+  Set<String> get favSeriesKeys => {
+        for (final e in _items)
+          if (e.favorite) normalizeSeriesKey(e.title),
+      };
+
+  bool isSeriesFav(String seriesKey) => favSeriesKeys.contains(seriesKey);
+
   void setFilter(LibraryFilter v) {
     if (_filter == v) return;
     _filter = v;
@@ -307,17 +320,40 @@ class LibraryState extends ChangeNotifier {
   }
 
   Future<void> toggleFavorite(MediaItem item) async {
-    await repository.setFavorite(item.id, !item.favorite);
-    await reloadItems();
+    // 挂剧语义:取反的是「这部剧」的状态(任一条目已收藏 = 已收藏)
+    final key = normalizeSeriesKey(item.title);
+    final now = isSeriesFav(key);
+    await setFavorite(item.id, !now);
   }
 
   /// 直接写目标值，而不是「取反传入的 item」。
   ///
   /// 播放页必须用这个：它手里的 `MediaItem` 是进页面时的快照，看完一集再点收藏
   /// 时快照早就过期了，`toggleFavorite` 会基于旧值取反，结果永远取消不掉收藏。
+  ///
+  /// 【挂剧】写的是整部剧:同一剧名键的所有条目一起置位/清除 ——
+  /// 收藏 A 源的「庆余年」,B 源同一部的图标也亮;取消就是整部取消。
+  /// 条目级 favorite 字段保持为唯一事实源(备份/恢复/重建全兼容),
+  /// 「剧」= 同键条目的并集。
   Future<void> setFavorite(String id, bool value) async {
-    await repository.setFavorite(id, value);
-    await reloadItems();
+    final target = _items.where((e) => e.id == id).toList();
+    if (target.isEmpty) {
+      await repository.setFavorite(id, value);
+      await reloadItems();
+      return;
+    }
+    final key = normalizeSeriesKey(target.first.title);
+    // 同剧的所有条目一起动(内存里的;别的入口后来新增的条目
+    // 收藏状态会在下次 reload 时由并集语义自然对齐)
+    final group = key.isEmpty
+        ? target
+        : _items.where((e) => normalizeSeriesKey(e.title) == key).toList();
+    for (final e in group) {
+      await repository.setFavorite(e.id, value);
+      final i = _items.indexOf(e);
+      if (i >= 0) _items[i] = e.copyWith(favorite: value);
+    }
+    notifyListeners();
   }
 
   Future<void> removeItem(MediaItem item) async {

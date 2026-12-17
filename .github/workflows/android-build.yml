@@ -108,11 +108,13 @@ jobs:
 
       # BUILD_SHA 注进包里:App「我的 → 检查更新」拿它和 latest Release
       # 的 target_commitish 比对,判断是否已有新构建。
+      # GATE_MASTER_KEY = 门锁的永久主密钥(仓库 Secret,没配则该兜底不启用):
+      # 当周验证码推送失败时,输它照样解锁,自己不会被锁在门外。
       - name: 构建 APK（按架构拆分）
-        run: flutter build apk --release --split-per-abi --dart-define=BUILD_SHA=${{ github.sha }}
+        run: flutter build apk --release --split-per-abi --dart-define=BUILD_SHA=${{ github.sha }} --dart-define=GATE_MASTER_KEY=${{ secrets.GATE_MASTER_KEY }}
 
       - name: 构建 APK（通用包）
-        run: flutter build apk --release --dart-define=BUILD_SHA=${{ github.sha }}
+        run: flutter build apk --release --dart-define=BUILD_SHA=${{ github.sha }} --dart-define=GATE_MASTER_KEY=${{ secrets.GATE_MASTER_KEY }}
 
       - name: 列出产物
         run: ls -lh build/app/outputs/flutter-apk/
